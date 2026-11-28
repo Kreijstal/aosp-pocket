@@ -236,9 +236,9 @@ final class DirectImage {
             projected=property(projected,"ro.crypto.state","encrypted");
             projected=property(projected,"ro.crypto.type","file");
         }
-        Files.write(temporary.toPath(),projected.getBytes("UTF-8"));
-        Files.move(temporary.toPath(),properties.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         if(sdk==32) {
+            Files.write(temporary.toPath(),projected.getBytes("UTF-8"));
+            Files.move(temporary.toPath(),properties.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             // 12L loads this profile after all partition defaults. Its display
             // defaults must follow the selected host geometry too.
             File profile=new File(root,"system/etc/pocket-profile.prop"),next=new File(profile.getPath()+".display-new");
@@ -254,8 +254,9 @@ final class DirectImage {
             boolean fbe=CeStorage.enabled(root) || CeEmulated.enabled(root);
             content=property(content,"ro.crypto.state",fbe?"encrypted":"unencrypted");
             if(fbe)content=property(content,"ro.crypto.type","file");
-            Files.write(next.toPath(),geometry.properties(content,refreshHz).getBytes("UTF-8"));
-            Files.move(next.toPath(),profile.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+            GuestProperties.write(context,root,profile,next,geometry.properties(content,refreshHz));
+        } else {
+            GuestProperties.write(context,root,properties,temporary,projected);
         }
         return root;
     }

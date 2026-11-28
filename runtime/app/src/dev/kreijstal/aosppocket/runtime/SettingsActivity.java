@@ -19,6 +19,8 @@ public final class SettingsActivity extends RuntimeActivity {
     private final List<Integer> versionSdks=new ArrayList<>();
     private TextView performance;
     private TextView adminStatus;
+    private TextView propsSummary;
+    private Button guestPropsButton;
     private Button adminToggle,adminCopy,adminRevoke;
     private String performanceReport;
     private boolean updating;
@@ -85,6 +87,13 @@ public final class SettingsActivity extends RuntimeActivity {
                 .show();
         });
         layout.addView(resetKeystore);
+        propsSummary = new TextView(this);
+        propsSummary.setTextColor(Color.DKGRAY);
+        layout.addView(propsSummary);
+        guestPropsButton = new Button(this);
+        guestPropsButton.setText("Guest properties…");
+        guestPropsButton.setOnClickListener(v -> showGuestPropertiesDialog());
+        layout.addView(guestPropsButton);
         status = new TextView(this);
         status.setLines(2);
         layout.addView(status);
@@ -192,6 +201,8 @@ public final class SettingsActivity extends RuntimeActivity {
             androidPage();
         }
         boolean ready = runtime != null;
+        guestPropsButton.setEnabled(ready && runtime.directBackend());
+        refreshGuestPropertiesSummary();
         if(adminToggle!=null){
             boolean enabled=ready && runtime.adminEnabled();
             adminStatus.setText(ready?runtime.adminStatus():"Connecting…");
@@ -265,5 +276,55 @@ public final class SettingsActivity extends RuntimeActivity {
         if (request != 1 || data.getData() == null) return;
         pendingImport = data.getData();
         onGuestChanged();
+    }
+
+    private void refreshGuestPropertiesSummary() {
+        propsSummary.setText(GuestProperties.summary(this));
+    }
+
+    private void showGuestPropertiesDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(8));
+
+        TextView help = new TextView(this);
+        help.setTextColor(Color.DKGRAY);
+        help.setText("Enter one debug.* or persist.* startup default per line as key=value. "
+            + "Lines starting with # are ignored. Restart Android to apply.");
+        box.addView(help);
+
+        EditText editor = new EditText(this);
+        editor.setTypeface(android.graphics.Typeface.MONOSPACE);
+        editor.setMinLines(8);
+        editor.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        editor.setHint("debug.hwui.profile=false");
+        editor.setText(GuestProperties.getRaw(this));
+        box.addView(editor);
+
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(box);
+
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+            .setTitle("Guest properties")
+            .setView(scroller)
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Clear all", (d, w) -> {
+                GuestProperties.clear(this);
+                refreshGuestPropertiesSummary();
+                Toast.makeText(this, "Custom guest properties cleared. Restart Android to apply.", Toast.LENGTH_LONG).show();
+            })
+            .setPositiveButton("Save", null)
+            .create();
+        dialog.show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                GuestProperties.setRaw(this, editor.getText().toString());
+                refreshGuestPropertiesSummary();
+                Toast.makeText(this, "Guest properties saved. Restart Android to apply.", Toast.LENGTH_LONG).show();
+                dialog.dismiss();
+            } catch (Exception error) {
+                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
     }
 }
