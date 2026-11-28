@@ -1,111 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Pocket API 32 attestation identity: the API 32 counterpart of the Android 9
-// adapter in runtime/attestation/preload.cpp.
+// Pocket API 32 self-contained TEESimulator Keymaster 4.1 HAL adapter.
 //
-// The Android 12L guest has no Android 10/11 `keystore` daemon and no KeyMint
-// AIDL device: `pocket-keystore` is keystore2 talking to the stock software
-// Keymaster HAL served by `pocket-crypto-api32`, and that HAL answers
-// KeymasterContext::GetVerifiedBootParams() from AOSP's pure-soft constants:
+// When the owner selects the `teesimulator` backend in Pocket Manager, there is
+// NO host passthrough: this library is preloaded into `pocket-crypto-api32`
+// (`pocket-keymaster`) and turns the guest's local Keymaster 4.1 HAL into a
+// self-contained simulated TEE HAL driven solely by
+// `/data/misc/keystore/pocket-teesim.json`:
 //
-//     verified_boot_state = 2 (UNVERIFIED), device_locked = false,
-//     verified_boot_key = empty, verified_boot_hash = empty
+//   1. CreateKeymasterDevice(SecurityLevel):
+//      Upgrades the HAL from SecurityLevel::SOFTWARE (0) to
+//      SecurityLevel::TRUSTED_ENVIRONMENT (1) so `getHardwareInfo()`,
+//      `PureSoftKeymasterContext::GetSecurityLevel()`, and
+//      `AttestationContext::GetSecurityLevel()` all report TRUSTED_ENVIRONMENT.
+//      AOSP's `build_attestation_record()` then emits `RootOfTrust` in
+//      `teeEnforced` ([704]) with `attestationSecurityLevel = 1` instead of
+//      software-only attestation.
 //
-// (Verified by disassembling libpuresoftkeymasterdevice.so @0xb244 in the
-// shipped image.) Those constants are the whole RootOfTrust the guest can
-// produce, and they are what sets DexProtector's anomaly flag in Revolut.
+//   2. GetVerifiedBootParams():
+//      Supplies locked/verified boot parameters (state, lock, 32-byte key and
+//      vbmeta digest) from `bootInfo` in `pocket-teesim.json`.
 //
-// This library is preloaded into pocket-crypto-api32. It defines the same
-// mangled symbols as keymaster::PureSoftKeymasterContext, so the ELF data
-// relocations of that class's vtable resolve to these functions. No ptrace, no
-// Binder hook, no image binary patching.
+//   3. getAttestationKey() / getAttestationChain():
+//      Serves owner-supplied EC/RSA attestation keys and certificate chains
+//      from `profiles[].keyboxB64` (standard keybox.xml) when present, falling
+//      back via `dlsym(RTLD_NEXT, ...)` to stock `libsoft_attestation_cert.so`
+//      when no real keybox is configured.
 //
-// Owner configuration reuses the Android 9 file verbatim:
-//     /data/misc/keystore/pocket-teesim.json
-//     {"bootInfo":{"deviceLocked":true,"verifiedBootState":0,...}, "profiles":[...]}
-// `bootInfo` is read here; `profiles`/`keyboxB64` is the part that only a full
-// TEESimulator KeyMint TA can serve (see REPORT.md stage 2).
+// Every interposed signature and calling convention was verified directly
+// against the shipped Android 12L AArch64 binaries (`pocket-crypto-api32`,
+// `libkeymaster41.so`, `libpuresoftkeymasterdevice.so`, `libkeymaster_portable.so`,
+// `libsoft_attestation_cert.so`).
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-namespace {
+#include "teesim_config.h"
 
-constexpr const char* kConfig = "/data/misc/keystore/pocket-teesim.json";
-constexpr size_t kBlobLength = 32;
-
-// Fallback when the owner has no configuration: a locked, "verified" boot.
-// 32 bytes each so DER encodings stay canonical; the classifier checks the
-// state and presence, not the AVB key's identity.
-unsigned char gBootKey[kBlobLength] = {
-    0x50, 0x4f, 0x43, 0x4b, 0x45, 0x54, 0x2d, 0x41, 0x56, 0x42, 0x2d, 0x56,
-    0x42, 0x4d, 0x45, 0x54, 0x41, 0x2d, 0x4b, 0x45, 0x59, 0x2d, 0x30, 0x30,
-    0x30, 0x31, 0x2d, 0x50, 0x4f, 0x43, 0x4b, 0x45,
+struct kblob {
+    const uint8_t* data;
+    size_t size;
 };
-unsigned char gBootHash[kBlobLength] = {
-    0x50, 0x4f, 0x43, 0x4b, 0x45, 0x54, 0x2d, 0x56, 0x42, 0x4d, 0x45, 0x54,
-    0x41, 0x2d, 0x44, 0x49, 0x47, 0x45, 0x53, 0x54, 0x2d, 0x30, 0x30, 0x30,
-    0x31, 0x2d, 0x50, 0x4f, 0x43, 0x4b, 0x45, 0x54,
-};
-int32_t gBootState = 0;   // KM_VERIFIED_BOOT_VERIFIED
-bool gDeviceLocked = true;
-pthread_once_t gLoadOnce = PTHREAD_ONCE_INIT;
-// Static, not on the stack: HAL Binder threads have small stacks.
-char gText[64 * 1024];
 
-// Minimal scan for the three bootInfo members; the file also carries profiles
-// and a base64 keybox, so a full JSON parser buys nothing here.
-bool readInteger(const char* text, const char* key, long* out) {
-    const char* at = strstr(text, key);
-    if (!at) return false;
-    at = strchr(at + strlen(key), ':');
-    if (!at) return false;
-    char* end = nullptr;
-    long value = strtol(at + 1, &end, 10);
-    if (end == at + 1) return false;
-    *out = value;
-    return true;
-}
-
-bool readBoolean(const char* text, const char* key, bool* out) {
-    const char* at = strstr(text, key);
-    if (!at) return false;
-    at = strchr(at + strlen(key), ':');
-    if (!at) return false;
-    ++at;
-    while (*at == ' ' || *at == '\t') ++at;
-    if (!strncmp(at, "true", 4)) { *out = true; return true; }
-    if (!strncmp(at, "false", 5)) { *out = false; return true; }
-    return false;
-}
-
-void load() {
-    FILE* file = fopen(kConfig, "rb");
-    if (!file) return;
-    char* text = gText;
-    const size_t length = fread(text, 1, sizeof(gText) - 1, file);
-    fclose(file);
-    if (length == 0 || length >= sizeof(gText) - 1) return;
-    text[length] = '\0';
-    long state = 0;
-    if (readInteger(text, "\"verifiedBootState\"", &state) && state >= 0 && state <= 3)
-        gBootState = static_cast<int32_t>(state);
-    bool locked = true;
-    if (readBoolean(text, "\"deviceLocked\"", &locked)) gDeviceLocked = locked;
-}
-
-}  // namespace
-
-// keymaster::KeymasterContext::GetVerifiedBootParams() returns
-// `const VerifiedBootParams*`: a pointer, in x0, to a struct the context owns
-// (the stock implementation fills a function-local static and returns its
-// address; libpuresoftkeymasterdevice.so @0xb244). Callers keep and
-// dereference that pointer, so it must stay valid for the process lifetime.
-// Layout: key{data,size}, hash{data,size}, int32 state, bool device_locked.
-struct kblob { const void* data; size_t size; };
+// Matches keymaster::AttestationContext::VerifiedBootParams on AArch64.
 struct vboot_params {
     kblob verified_boot_key;
     kblob verified_boot_hash;
@@ -114,31 +55,197 @@ struct vboot_params {
 };
 static_assert(sizeof(vboot_params) == 40, "VerifiedBootParams layout");
 
-namespace {
-vboot_params gParams;
-pthread_once_t gParamsOnce = PTHREAD_ONCE_INIT;
+// Matches keymaster::CertificateChain return ABI on AArch64:
+// non-trivial destructor guarantees indirect return via x8 (sret), identical to
+// libsoft_attestation_cert.so's keymaster::getAttestationChain().
+struct CertChainReturn {
+    kblob* entries;
+    size_t entry_count;
+    CertChainReturn() : entries(nullptr), entry_count(0) {}
+    ~CertChainReturn() {}
+};
+static_assert(sizeof(CertChainReturn) == 16, "keymaster_cert_chain_t layout");
 
-void fillParams() {
-    pthread_once(&gLoadOnce, load);
-    gParams.verified_boot_key = {gBootKey, kBlobLength};
-    gParams.verified_boot_hash = {gBootHash, kBlobLength};
-    gParams.verified_boot_state = gBootState;
-    gParams.device_locked = gDeviceLocked;
+namespace {
+
+constexpr const char* kConfigPath = "/data/misc/keystore/pocket-teesim.json";
+constexpr int32_t kSecurityLevelTrustedEnvironment = 1;
+constexpr int32_t kKmErrorOk = 0;
+constexpr int32_t kKmErrorUnsupportedAlgorithm = -4;
+constexpr int32_t kKmErrorMemoryAllocationFailed = -41;
+
+// Static buffers: HAL Binder threads have small stacks.
+char gJsonText[128 * 1024];
+uint8_t gXmlScratch[pocket_teesim::kMaxXmlBytes];
+pocket_teesim::Config gConfig;
+vboot_params gBootParams;
+kblob gRsaKeyBlob;
+kblob gEcKeyBlob;
+pthread_once_t gInitOnce = PTHREAD_ONCE_INIT;
+
+void initConfig() {
+    pocket_teesim::initDefaults(&gConfig);
+    FILE* file = fopen(kConfigPath, "rb");
+    if (file) {
+        const size_t length = fread(gJsonText, 1, sizeof(gJsonText) - 1, file);
+        fclose(file);
+        if (length > 0 && length < sizeof(gJsonText) - 1) {
+            gJsonText[length] = '\0';
+            pocket_teesim::parseConfigJson(gJsonText, length, &gConfig, gXmlScratch,
+                                           sizeof(gXmlScratch));
+        }
+    }
+    gBootParams.verified_boot_key = {gConfig.boot_key, pocket_teesim::kBootBlobLength};
+    gBootParams.verified_boot_hash = {gConfig.boot_hash, pocket_teesim::kBootBlobLength};
+    gBootParams.verified_boot_state = gConfig.boot_state;
+    gBootParams.device_locked = gConfig.device_locked;
+
+    gRsaKeyBlob = {gConfig.rsa.key_der, gConfig.rsa.key_len};
+    gEcKeyBlob = {gConfig.ec.key_der, gConfig.ec.key_len};
 }
+
+void ensureInitialized() {
+    pthread_once(&gInitOnce, initConfig);
+}
+
+const pocket_teesim::KeyboxSlot* keyboxSlotFor(int32_t alg) {
+    if (alg == pocket_teesim::kAlgEc && gConfig.ec.valid) return &gConfig.ec;
+    if (alg == pocket_teesim::kAlgRsa && gConfig.rsa.valid) return &gConfig.rsa;
+    return nullptr;
+}
+
+using OperatorNewArrayNothrowFn = void* (*)(size_t, const void*);
+using OperatorDeleteArrayFn = void (*)(void*);
+
+bool resolveCppArrayAlloc(OperatorNewArrayNothrowFn* out_new, const void** out_nothrow,
+                          OperatorDeleteArrayFn* out_del) {
+    void* fn_new = dlsym(RTLD_DEFAULT, "_ZnamRKSt9nothrow_t");
+    void* sym_nothrow = dlsym(RTLD_DEFAULT, "_ZSt7nothrow");
+    void* fn_del = dlsym(RTLD_DEFAULT, "_ZdaPv");
+    if (!fn_new || !sym_nothrow || !fn_del) return false;
+    *out_new = reinterpret_cast<OperatorNewArrayNothrowFn>(fn_new);
+    *out_nothrow = sym_nothrow;
+    *out_del = reinterpret_cast<OperatorDeleteArrayFn>(fn_del);
+    return true;
+}
+
 }  // namespace
 
+// -----------------------------------------------------------------------------
+// 1. Upgrade local Keymaster 4.1 HAL to SecurityLevel::TRUSTED_ENVIRONMENT (1).
+// -----------------------------------------------------------------------------
+extern "C" __attribute__((visibility("default")))
+void* pocket_create_keymaster_device(int32_t security_level) {
+    ensureInitialized();
+    using CreateFn = void* (*)(int32_t);
+    static constexpr const char* kSym =
+        "_ZN9keymaster4V4_121CreateKeymasterDeviceEN7android8hardware9keymaster4V4_013SecurityLevelE";
+    CreateFn real_create = reinterpret_cast<CreateFn>(dlsym(RTLD_NEXT, kSym));
+    if (!real_create) return nullptr;
+    // Always promote SOFTWARE (0) to TRUSTED_ENVIRONMENT (1) under teesimulator.
+    const int32_t effective_level =
+        (security_level == 0) ? kSecurityLevelTrustedEnvironment : security_level;
+    return real_create(effective_level);
+}
+
+__asm__(
+    ".globl _ZN9keymaster4V4_121CreateKeymasterDeviceEN7android8hardware9keymaster4V4_013SecurityLevelE\n"
+    ".set _ZN9keymaster4V4_121CreateKeymasterDeviceEN7android8hardware9keymaster4V4_013SecurityLevelE, "
+    "pocket_create_keymaster_device\n");
+
+// -----------------------------------------------------------------------------
+// 2. Supply VerifiedBootParams from pocket-teesim.json bootInfo.
+// -----------------------------------------------------------------------------
 extern "C" __attribute__((visibility("default")))
 const vboot_params* pocket_verified_boot_params(const void* self, int32_t* error) {
     (void)self;
-    pthread_once(&gParamsOnce, fillParams);
-    if (error) *error = 0;  // KM_ERROR_OK
-    return &gParams;
+    ensureInitialized();
+    if (error) *error = kKmErrorOk;
+    return &gBootParams;
 }
 
-#define POCKET_BOOT_PARAMS(symbol)                                                        \
+#define POCKET_BOOT_PARAMS(symbol) \
     __asm__(".globl " symbol "\n.set " symbol ", pocket_verified_boot_params\n")
 
-POCKET_BOOT_PARAMS("_ZNK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t");
-POCKET_BOOT_PARAMS("_ZNK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t");
-POCKET_BOOT_PARAMS("_ZThn16_NK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t");
-POCKET_BOOT_PARAMS("_ZThn8_NK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t");
+POCKET_BOOT_PARAMS(
+    "_ZNK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t");
+POCKET_BOOT_PARAMS(
+    "_ZNK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t");
+POCKET_BOOT_PARAMS(
+    "_ZThn16_NK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t");
+POCKET_BOOT_PARAMS(
+    "_ZThn8_NK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t");
+
+// -----------------------------------------------------------------------------
+// 3. Serve owner-supplied keybox attestation key & chain when configured.
+// -----------------------------------------------------------------------------
+extern "C" __attribute__((visibility("default")))
+const kblob* pocket_get_attestation_key(int32_t algorithm, int32_t* error) {
+    ensureInitialized();
+    if (const pocket_teesim::KeyboxSlot* slot = keyboxSlotFor(algorithm)) {
+        if (error) *error = kKmErrorOk;
+        return (algorithm == pocket_teesim::kAlgEc) ? &gEcKeyBlob : &gRsaKeyBlob;
+    }
+    using KeyFn = const kblob* (*)(int32_t, int32_t*);
+    static constexpr const char* kSym =
+        "_ZN9keymaster17getAttestationKeyE21keymaster_algorithm_tP17keymaster_error_t";
+    KeyFn real_fn = reinterpret_cast<KeyFn>(dlsym(RTLD_NEXT, kSym));
+    if (real_fn) return real_fn(algorithm, error);
+    if (error) *error = kKmErrorUnsupportedAlgorithm;
+    return nullptr;
+}
+
+__asm__(
+    ".globl _ZN9keymaster17getAttestationKeyE21keymaster_algorithm_tP17keymaster_error_t\n"
+    ".set _ZN9keymaster17getAttestationKeyE21keymaster_algorithm_tP17keymaster_error_t, "
+    "pocket_get_attestation_key\n");
+
+__attribute__((visibility("default")))
+CertChainReturn pocket_get_attestation_chain(int32_t algorithm, int32_t* error)
+    __asm__("_ZN9keymaster19getAttestationChainE21keymaster_algorithm_tP17keymaster_error_t");
+
+CertChainReturn pocket_get_attestation_chain(int32_t algorithm, int32_t* error) {
+    ensureInitialized();
+    if (const pocket_teesim::KeyboxSlot* slot = keyboxSlotFor(algorithm)) {
+        OperatorNewArrayNothrowFn cpp_new = nullptr;
+        const void* cpp_nothrow = nullptr;
+        OperatorDeleteArrayFn cpp_del = nullptr;
+        if (resolveCppArrayAlloc(&cpp_new, &cpp_nothrow, &cpp_del)) {
+            CertChainReturn chain;
+            const size_t count = slot->cert_count;
+            kblob* entries =
+                static_cast<kblob*>(cpp_new(count * sizeof(kblob), cpp_nothrow));
+            if (!entries) {
+                if (error) *error = kKmErrorMemoryAllocationFailed;
+                return chain;
+            }
+            memset(entries, 0, count * sizeof(kblob));
+            for (size_t i = 0; i < count; ++i) {
+                const size_t clen = slot->cert_len[i];
+                uint8_t* copy = static_cast<uint8_t*>(cpp_new(clen, cpp_nothrow));
+                if (!copy) {
+                    for (size_t j = 0; j < i; ++j) {
+                        cpp_del(const_cast<uint8_t*>(entries[j].data));
+                    }
+                    cpp_del(entries);
+                    if (error) *error = kKmErrorMemoryAllocationFailed;
+                    return chain;
+                }
+                memcpy(copy, slot->cert_der[i], clen);
+                entries[i].data = copy;
+                entries[i].size = clen;
+            }
+            chain.entries = entries;
+            chain.entry_count = count;
+            if (error) *error = kKmErrorOk;
+            return chain;
+        }
+    }
+    using ChainFn = CertChainReturn (*)(int32_t, int32_t*);
+    static constexpr const char* kSym =
+        "_ZN9keymaster19getAttestationChainE21keymaster_algorithm_tP17keymaster_error_t";
+    ChainFn real_fn = reinterpret_cast<ChainFn>(dlsym(RTLD_NEXT, kSym));
+    if (real_fn) return real_fn(algorithm, error);
+    if (error) *error = kKmErrorUnsupportedAlgorithm;
+    return CertChainReturn();
+}

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Build the API 32 attestation identity library (libpocket_teesim_api32.so).
+"""Build the API 32 self-contained TEESimulator Keymaster HAL library (libpocket_teesim_api32.so).
 
-Unlike the Android 9 adapter, this library does not link TEESimulator's Rust
-KeyMint TA: on API 32 the guest's keystore2 talks to a Keymaster 4.1 HIDL HAL,
-so only the HAL's boot record can be replaced without a KeyMint-to-KM4 bridge.
-See /home/pi/work/teesim/REPORT.md, stage 2.
+When the `teesimulator` backend is selected, Pocket preloads this library into
+`pocket-crypto-api32` with no host passthrough:
+  - promotes CreateKeymasterDevice() to SecurityLevel::TRUSTED_ENVIRONMENT (1)
+  - overrides GetVerifiedBootParams() from pocket-teesim.json bootInfo
+  - serves owner-supplied keyboxB64 EC/RSA keys & cert chains (falling back to
+    stock libsoft_attestation_cert.so when no keybox is configured).
 """
 import argparse
 import hashlib
@@ -30,15 +32,21 @@ def main():
     release = args.out_dir/'libpocket_teesim_api32.so'
     subprocess.run([
         str(llvm/'aarch64-linux-android32-clang++'), '-std=c++17', '-O2', '-fPIC', '-shared',
-        '-fno-rtti', '-fno-exceptions', '-nostdlib++', '-Wall', '-Wextra', '-Werror',
+        '-fvisibility=hidden', '-fno-rtti', '-fno-exceptions', '-nostdlib++',
+        '-Wall', '-Wextra', '-Werror',
         '-Wl,-z,max-page-size=16384', '-Wl,--exclude-libs,ALL', '-Wl,--no-undefined',
-        '-o', str(release), str(SOURCE/'boot_context.cpp')], check=True)
+        '-o', str(release), str(SOURCE/'boot_context.cpp'), '-ldl'], check=True)
     subprocess.run([str(llvm/'llvm-strip'), '--strip-unneeded', str(release)], check=True)
     validation = {
         'api': 32, 'abi': 'arm64-v8a', 'nativeBuild': 'PASS',
         'interposed': [
+            '_ZN9keymaster4V4_121CreateKeymasterDeviceEN7android8hardware9keymaster4V4_013SecurityLevelE',
             '_ZNK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t',
             '_ZNK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t',
+            '_ZThn16_NK9keymaster24PureSoftKeymasterContext21GetVerifiedBootParamsEP17keymaster_error_t',
+            '_ZThn8_NK9keymaster22SoftAttestationContext21GetVerifiedBootParamsEP17keymaster_error_t',
+            '_ZN9keymaster17getAttestationKeyE21keymaster_algorithm_tP17keymaster_error_t',
+            '_ZN9keymaster19getAttestationChainE21keymaster_algorithm_tP17keymaster_error_t',
         ],
         'activation': 'system-data/misc/keystore/pocket-attestation-backend = teesimulator '
                       'and system-data/misc/keystore/pocket-teesim.json (owner, 0600)',
