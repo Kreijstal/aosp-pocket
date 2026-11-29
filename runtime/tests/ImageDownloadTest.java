@@ -66,6 +66,21 @@ public final class ImageDownloadTest {
     }
     public static void main(String[] args)throws Exception {
         Path temp=Files.createTempDirectory("pocket-image-test-");
+        File gatedRoot=temp.resolve("gated-image").toFile();
+        String selector="system/etc/pocket-external-volume32";
+        Path parked=new File(gatedRoot,selector+".gated").toPath();
+        Files.createDirectories(parked.getParent());
+        check(!ImageArchive.installed(gatedRoot,selector,32),"Missing selector accepted");
+        Files.write(parked,new byte[]{1});
+        check(ImageArchive.installed(gatedRoot,selector,32),"Disabled volume forced image reinstall");
+        check(!ImageArchive.installed(gatedRoot,selector,29),"Gated selector accepted for another SDK");
+        check(!ImageArchive.installed(gatedRoot,"system/etc/other",32),"Unrelated missing file accepted");
+        Path allow=gatedRoot.toPath().resolve(".pocket-external-appfuse-allowed");
+        Files.write(allow,new byte[]{1});
+        check(!ImageArchive.installed(gatedRoot,selector,32),"Enabled volume accepted missing selector");
+        Files.delete(allow);Files.delete(parked);
+        Files.createSymbolicLink(parked,temp);
+        rejected(()->ImageArchive.installed(gatedRoot,selector,32));
         spaceAccounting(temp);
         byte[] body=new byte[200000];new Random(17).nextBytes(body);String digest=sha(body);
         AtomicLong range=new AtomicLong(-1);HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);

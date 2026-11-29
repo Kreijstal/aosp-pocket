@@ -98,7 +98,7 @@ final class RemoteImage {
         if(!root.isDirectory() && !root.mkdirs())throw new IOException("Cannot create image directory");
         File marker=new File(root,".pocket-image-id"),pending=new File(root,".pocket-image-installing");
         boolean complete=!pending.exists();
-        if(complete)for(String name:files.keySet())if(!ImageArchive.target(root,name).isFile()){complete=false;break;}
+        if(complete)for(String name:files.keySet())if(!ImageArchive.installed(root,name,sdk)){complete=false;break;}
         if(complete && marker.isFile())try(InputStream in=new FileInputStream(marker)) {
             if(read(in,128).trim().equals(sha))return true;
         }

@@ -34,6 +34,14 @@ final class ImageArchive {
     static File target(File root,String name)throws IOException {
         path(name);return checkedTarget(root,name);
     }
+    static boolean installed(File root,String name,int sdk)throws IOException {
+        if(target(root,name).isFile())return true;
+        // ExternalVolume32 parks this selector while AppFuse is disabled.
+        // It remains part of the installed image in that state.
+        return sdk==32 && name.equals("system/etc/pocket-external-volume32")
+                && !new File(root,".pocket-external-appfuse-allowed").exists()
+                && target(root,name+".gated").isFile();
+    }
     private static File checkedTarget(File root,String name)throws IOException {
         if(Files.isSymbolicLink(root.toPath()))throw new IOException("Image root is a symlink");
         File result=new File(root,name);
