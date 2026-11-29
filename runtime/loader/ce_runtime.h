@@ -162,6 +162,9 @@ fail:raw(__NR_close,memory,0,0,0,0,0);return rc;
 }
 static int ce_dispatch(long nr,__u64* r,ucontext_t* context) {
     if(!ce_enabled)return 0;
+    // Anonymous mappings cannot reference CE files. Avoid allocating another
+    // mapping just to discover that during descriptor lookup below.
+    if(nr==__NR_mmap && (r[3]&MAP_ANONYMOUS))return 0;
     switch(nr) {
     case __NR_fstat:case __NR_ftruncate:case __NR_fchmod:case __NR_fchown:case __NR_getdents64:case __NR_getcwd:case __NR_fchdir:
     case __NR_fsync:case __NR_fdatasync:case __NR_fcntl:case __NR_close:case __NR_dup:case __NR_dup3:case __NR_mmap:

@@ -656,6 +656,7 @@ static void install_handler(void) {
     long result=raw(__NR_rt_sigaction,SIGSYS,(long)&action,0,8,0,0);
     if(result<0)fail("sigaction",result);
 }
+#include "mmap_filter.h"
 static void install_filter(void) {
     struct sock_filter code[320];unsigned used=0;
 #define STMT(c,k) do {code[used++]=(struct sock_filter)BPF_STMT(c,k);}while(0)
@@ -669,6 +670,8 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JGE|BPF_K,LOADER_WINDOW,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr));
+    for(unsigned i=0;i<sizeof(pocket_mmap_filter)/sizeof(*pocket_mmap_filter);i++)
+        code[used++]=pocket_mmap_filter[i];
     // An opt-in getpid argument distinguishes our filter from host filters.
     JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_getpid,0,5);
     STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args));
@@ -684,7 +687,7 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JEQ|BPF_K,AF_INET6,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
-    const unsigned numbers[]={__NR_mmap,__NR_ioctl,__NR_close,__NR_dup,__NR_dup3,__NR_fcntl,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
+    const unsigned numbers[]={__NR_ioctl,__NR_close,__NR_dup,__NR_dup3,__NR_fcntl,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
         __NR_getdents64,__NR_fchmod,__NR_fsync,__NR_fdatasync,
         __NR_fstatfs,__NR_fgetxattr,__NR_fsetxattr,__NR_flistxattr,__NR_fremovexattr,
         __NR_sendto,__NR_sendmsg,__NR_sendmmsg,__NR_write,__NR_writev,__NR_pwrite64,__NR_pwritev,__NR_pwritev2,__NR_ftruncate,__NR_sendfile,__NR_splice,__NR_copy_file_range,
