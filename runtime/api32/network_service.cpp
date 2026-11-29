@@ -6,7 +6,7 @@
 #include "binder_listeners.h"
 #include "received_rights.h"
 #include "../loader/network_policy.h"
-#include "../api28/binder_identity.h"
+#include "network_identity.h"
 #include "kernel_identity.h"
 #include <FwmarkCommand.h>
 #include <binder/IServiceManager.h>
@@ -223,10 +223,9 @@ void serveFwmark(int server,const sp<Netd32>& service) {
         int fd=accept4(server,nullptr,nullptr,SOCK_CLOEXEC);
         if(fd<0){if(errno==EINTR)continue;return;}
         timeval timeout{2,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-        ucred peer{};socklen_t peerSize=sizeof(peer);uint64_t identity=0;
+        uint64_t identity=0;
         bool trusted=kernelUid!=static_cast<uid_t>(-1) &&
-            !getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&peerSize) && peer.uid==kernelUid &&
-            pocket_binder_identity(peer.pid,&identity);
+            pocket_network_receive_identity(fd,kernelUid,&identity);
         char bytes[sizeof(FwmarkCommand)+sizeof(FwmarkConnectInfo)]{};
         alignas(cmsghdr) char control[CMSG_SPACE(8*sizeof(int))]{};
         iovec buffer{bytes,sizeof(bytes)};msghdr message{};

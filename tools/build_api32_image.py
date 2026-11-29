@@ -123,6 +123,7 @@ def main():
     generated.update(device_payloads)
     generated['system/etc/pocket-manager-control32']=b'input-control-v1\n'
     generated['system/etc/pocket-app-readiness32']=b'boot-broadcasts-and-volume-v1\n'
+    generated['system/etc/pocket-network-caller32']=b'proc-stat-fd-v1\n'
     # Bootstrap participates in the current loader's internal lower-view API;
     # do not copy an older fixture executable after changing that contract.
     preparation=out/'pocket-runtime-prepare-api32';cc=args.ndk.resolve()/'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android32-clang'
@@ -171,19 +172,24 @@ def main():
     generated['system/etc/pocket-runtime-boot.sh']=boot.encode()
     crypto_info=json.loads((crypto_dir/'build.json').read_text())
     # The frozen fixture is an immutable baseline, not a source freshness
-    # cache. Rebuild netd so RPC/error-path fixes cannot silently ship with
-    # an older daemon while Manager embeds the newly built network client.
-    network_dir=build_network(args.ndk.resolve())
+    # cache. Rebuild both standalone receivers to match the loader and core.
+    network_dir=build_network(args.ndk.resolve(),dns=True)
     network=out/'pocket-netd-runtime-api32';shutil.copyfile(network_dir/'pocket-netd-api32',network)
     if not reserve_interpreter(network):raise ValueError('Runtime netd needs a loader interpreter reservation')
     generated['system/bin/pocket-netd-api32']=network.read_bytes()
+    dns=out/'pocket-dns-runtime-api32';shutil.copyfile(network_dir/'pocket-dns-api32',dns)
+    if not reserve_interpreter(dns):raise ValueError('Runtime DNS needs a loader interpreter reservation')
+    generated['system/bin/pocket-dns-api32']=dns.read_bytes()
     network_info={'sha256':hashlib.sha256(network.read_bytes()).hexdigest(),
+        'dnsSha256':hashlib.sha256(dns.read_bytes()).hexdigest(),
         'probeSha256':hashlib.file_digest((network_dir/'pocket-network-probe-api32').open('rb'),'sha256').hexdigest(),
         'sources':{name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in [
             'tools/build_api32_image.py','tools/build_api32_network.py','runtime/api32/network_service.cpp',
             'runtime/api32/network_probe.cpp','runtime/api32/received_rights.h','runtime/api32/binder_listeners.h',
             'runtime/api32/service_output.h','runtime/direct/kernel_identity.h','runtime/loader/network_policy.h',
-            'runtime/api28/binder_identity.h']}}
+            'runtime/api32/dns_service.cpp','runtime/api32/network_identity.h',
+            'runtime/loader/binder_identity.h','runtime/loader/network_identity_protocol.h',
+            'runtime/loader/network_identity_transport.h']}}
     generated['system/bin/pocket-loader']=build_loader(args.ndk.resolve(),out).read_bytes()
     # This provider is a production package-lifecycle observer, protected by
     # DUMP and a system-UID check. It contains no test activity or boot probes.

@@ -22,7 +22,7 @@
 #include "dns_packet.h"
 #include "binder_listeners.h"
 #include "kernel_identity.h"
-#include "../api28/binder_identity.h"
+#include "network_identity.h"
 #include "../loader/network_policy.h"
 using namespace android;
 using namespace android::net;
@@ -151,9 +151,11 @@ void failure(int fd,int error) {
     char response[]="401";dnsTransfer32(fd,response,sizeof(response),true);dnsTransfer32(fd,&error,sizeof(error),true);
 }
 void query(int fd,const sp<Resolver32>& resolver) {
-    ucred peer{};socklen_t length=sizeof(peer);uint64_t identity=0;
-    if(getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&peer,&length) || peer.uid!=pocket_kernel_uid_from_proc() ||
-       !pocket_binder_identity(peer.pid,&identity)){failure(fd,EAI_FAIL);return;}
+    uint64_t identity=0;
+    uid_t kernelUid=pocket_kernel_uid_from_proc();
+    if(kernelUid==static_cast<uid_t>(-1) || !pocket_network_receive_identity(fd,kernelUid,&identity)) {
+        failure(fd,EAI_FAIL);return;
+    }
     std::string request;char byte=0;
     while(request.size()<11000) {
         ssize_t count=recv(fd,&byte,1,0);if(count<0 && errno==EINTR)continue;

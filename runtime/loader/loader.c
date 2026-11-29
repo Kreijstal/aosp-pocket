@@ -36,6 +36,7 @@ struct PocketLoaderConfig pocket_loader_config={.magic="PCKELF01"};
 static size_t root_size;
 static size_t page_size;
 static int guest_identity,data_alias,module_view,denylist_view,readonly_view;
+static int network_identity_enabled;
 // Android12L IVold REMOUNT_MODE_*; selected by zygote before dropping UID0.
 static unsigned external_storage_mode;
 static unsigned guest_groups[64],guest_group_count;
@@ -305,6 +306,7 @@ __attribute__((noinline)) static void path_dispatch(long,__u64*,ucontext_t*,char
 #include "external_runtime.h"
 #include "external_kernel_scope.h"
 #include "external_namespace_runtime.h"
+#include "network_identity_transport.h"
 // Filesystem UNIX destinations occur outside bind/connect too. In particular,
 // 12L zygote sends SIGCHLD notifications to /data/system/unsolzygotesocket.
 // Payload/iovec/control pointers retain their kernel ABI, including SCM_RIGHTS.
@@ -467,8 +469,17 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
             char* mapped=(char*)memory;rc=map_path(address.sun_path,mapped);
             size_t n=rc<0?0:length(mapped,PATH_LIMIT);
             if(!rc && n>=sizeof(address.sun_path))rc=-ENAMETOOLONG;
-            if(!rc) {memcpy(address.sun_path,mapped,n+1);
-                rc=raw(nr,r[0],(long)&address,offsetof(struct sockaddr_un,sun_path)+n+1,0,0,0);}
+            if(!rc) {
+                int send_identity=nr==__NR_connect && network_identity_enabled &&
+                    (equal(address.sun_path,"/dev/socket/dnsproxyd",sizeof("/dev/socket/dnsproxyd")) ||
+                     equal(address.sun_path,"/dev/socket/fwmarkd",sizeof("/dev/socket/fwmarkd")));
+                memcpy(address.sun_path,mapped,n+1);
+                rc=raw(nr,r[0],(long)&address,offsetof(struct sockaddr_un,sun_path)+n+1,0,0,0);
+                if(!rc && send_identity) {
+                    rc=pocket_network_send_identity((int)r[0]);
+                    if(rc<0)raw(__NR_shutdown,r[0],SHUT_RDWR,0,0,0,0);
+                }
+            }
             raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);r[0]=rc;return;
         }
         r[0]=raw(nr,r[0],r[1],r[2],0,0,0);return;
@@ -800,6 +811,10 @@ uintptr_t pocket_loader_start(uintptr_t* stack) {
     data_alias=raw(__NR_newfstatat,AT_FDCWD,(long)data_path,(long)&data_stat,0,0,0)==0 && S_ISDIR(data_stat.st_mode);
     memcpy(data_path+root_size,"/.pocket-readonly-system",sizeof("/.pocket-readonly-system"));
     readonly_view=guest_identity && raw(__NR_newfstatat,AT_FDCWD,(long)data_path,(long)&data_stat,AT_SYMLINK_NOFOLLOW,0,0)==0 && S_ISREG(data_stat.st_mode);
+    memcpy(data_path+root_size,POCKET_NETWORK_IDENTITY_MARKER,sizeof(POCKET_NETWORK_IDENTITY_MARKER));
+    network_identity_enabled=guest_identity &&
+        raw(__NR_newfstatat,AT_FDCWD,(long)data_path,(long)&data_stat,AT_SYMLINK_NOFOLLOW,0,0)==0 &&
+        S_ISREG(data_stat.st_mode);
     memcpy(data_path+root_size,"/.pocket-ce-enabled",sizeof("/.pocket-ce-enabled"));
     ce_enabled=raw(__NR_newfstatat,AT_FDCWD,(long)data_path,(long)&data_stat,0,0,0)==0;
     if(ce_enabled) {
