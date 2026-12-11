@@ -7,9 +7,7 @@
 # "teesimulator" backend and an owner-only pocket-teesim.json exists
 # (see AttestationPreload32.java).
 #
-# It deliberately links nothing but libc: the interposed symbols are resolved by
-# the loader before libpuresoftkeymasterdevice.so, and the library must work in
-# the HAL process even if every optional dependency is missing.
+# The key-blob upgrader uses the pinned guest Keymaster and C++ libraries.
 cmake_minimum_required(VERSION 3.22)
 project(pocket_teesim_api32 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -18,8 +16,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT ANDROID OR NOT ANDROID_PLATFORM STREQUAL "android-32")
   message(FATAL_ERROR "This adapter targets the Android 12L guest (android-32)")
 endif()
+if(NOT ANDROID_STL STREQUAL "none")
+  message(FATAL_ERROR "Use ANDROID_STL=none; this adapter links the pinned guest C++ library")
+endif()
 
-add_library(pocket_teesim_api32 SHARED boot_context.cpp)
+if(NOT API32_SOURCE OR NOT GUEST_LIBS)
+  message(FATAL_ERROR "Set API32_SOURCE to the pinned sources and GUEST_LIBS to API32 system/lib64")
+endif()
+add_library(pocket_teesim_api32 SHARED boot_context.cpp key_blob_upgrade.cpp)
+target_include_directories(pocket_teesim_api32 SYSTEM PRIVATE
+  ${API32_SOURCE}/system-keymaster/include ${API32_SOURCE}/libhardware/include
+  ${CMAKE_SYSROOT}/usr/include/c++/v1)
+target_compile_options(pocket_teesim_api32 PRIVATE -nostdlib++)
+target_link_options(pocket_teesim_api32 PRIVATE -nostdlib++ -Wl,--no-undefined)
+target_link_libraries(pocket_teesim_api32 PRIVATE
+  ${GUEST_LIBS}/libkeymaster_portable.so ${GUEST_LIBS}/libc++.so dl)
 target_compile_options(pocket_teesim_api32 PRIVATE -fno-rtti -fno-exceptions -Wall -Wextra -Werror)
 target_link_options(pocket_teesim_api32 PRIVATE
   # 16 KiB pages: the guest runtime is built for the host kernel's page size.
