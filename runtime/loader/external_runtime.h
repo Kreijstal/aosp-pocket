@@ -269,12 +269,11 @@ static long external_statfs_fd_rpc(int fd,uintptr_t output,char* scratch) {
 
 static int external_statfs_dispatch(long nr,__u64* r) {
     if(!external_files_enabled || nr!=__NR_fstatfs)return 0;
-    long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(memory<0){r[0]=memory;return 1;}
-    char* scratch=(char*)memory;
+    int slot=-1;char* scratch=scratch_alloc(PATH_LIMIT,&slot);
+    if(!scratch){r[0]=(uint64_t)-ENOMEM;return 1;}
     if(external_namespace_enabled && external_carrier_kind((int)r[0])) {
         r[0]=external_statfs_fd_rpc((int)r[0],r[1],scratch);
-        raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);return 1;
+        scratch_free(scratch,PATH_LIMIT,slot);return 1;
     }
     external_root_path(scratch,"/.pocket-external-device");uint64_t device=0;
     long file=raw(__NR_openat,AT_FDCWD,(long)scratch,O_RDONLY|O_CLOEXEC|O_NOFOLLOW,0,0,0),count=-1;
@@ -283,7 +282,7 @@ static int external_statfs_dispatch(long nr,__u64* r) {
     if(count==sizeof(device) && device && raw(__NR_fstat,r[0],(long)&st,0,0,0,0)==0 && st.st_dev==device && st.st_ino>=3 && st.st_ino<=INT32_MAX) {
         r[0]=external_statfs_rpc((unsigned)st.st_ino,r[1],scratch);handled=1;
     }
-    raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);return handled;
+    scratch_free(scratch,PATH_LIMIT,slot);return handled;
 }
 static int external_open_dispatch(long nr,__u64* r,const char* original,const char* mapped,char* scratch) {
     if(!external_files_enabled || nr!=__NR_openat)return 0;

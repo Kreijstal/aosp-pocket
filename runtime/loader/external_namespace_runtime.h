@@ -112,14 +112,14 @@ static int external_directory_fd_dispatch(long nr,__u64* r) {
     if(nr==__NR_fchmod || nr==__NR_fchown){r[0]=(uint64_t)-EPERM;return 1;}
     if(nr==__NR_fgetxattr || nr==__NR_fsetxattr || nr==__NR_flistxattr || nr==__NR_fremovexattr){r[0]=(uint64_t)-EOPNOTSUPP;return 1;}
     if(nr!=__NR_getdents64 && nr!=__NR_lseek && nr!=__NR_fstat && nr!=__NR_fcntl && nr!=__NR_fsync && nr!=__NR_fdatasync && nr!=__NR_fchdir){r[0]=(uint64_t)-ENOTSOCK;return 1;}
-    long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(memory<0){r[0]=memory;return 1;}
-    if(nr==__NR_fchdir)r[0]=external_directory_chdir(fd,(char*)memory);
-    else if(nr==__NR_getdents64)r[0]=external_directory_rpc(POCKET_EXT_DIR_READ,r[2]>65536?65536:(unsigned)r[2],0,fd,r[1],(char*)memory);
-    else if(nr==__NR_lseek)r[0]=external_directory_rpc(POCKET_EXT_DIR_SEEK,(unsigned)r[2],r[1],fd,0,(char*)memory);
-    else if(nr==__NR_fstat)r[0]=external_namespace_rpc(POCKET_EXT_FSTAT,0,0,0,0,0,0,fd,r[1],(char*)memory);
-    else if(nr==__NR_fcntl)r[0]=external_directory_rpc(POCKET_EXT_DIR_FLAGS,r[1]==F_SETFL,r[1]==F_SETFL?r[2]:0,fd,0,(char*)memory);
-    else r[0]=external_directory_rpc(POCKET_EXT_DIR_SYNC,nr==__NR_fdatasync,0,fd,0,(char*)memory);
-    raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);return 1;
+    int slot=-1;char* memory=scratch_alloc(PATH_LIMIT,&slot);if(!memory){r[0]=(uint64_t)-ENOMEM;return 1;}
+    if(nr==__NR_fchdir)r[0]=external_directory_chdir(fd,memory);
+    else if(nr==__NR_getdents64)r[0]=external_directory_rpc(POCKET_EXT_DIR_READ,r[2]>65536?65536:(unsigned)r[2],0,fd,r[1],memory);
+    else if(nr==__NR_lseek)r[0]=external_directory_rpc(POCKET_EXT_DIR_SEEK,(unsigned)r[2],r[1],fd,0,memory);
+    else if(nr==__NR_fstat)r[0]=external_namespace_rpc(POCKET_EXT_FSTAT,0,0,0,0,0,0,fd,r[1],memory);
+    else if(nr==__NR_fcntl)r[0]=external_directory_rpc(POCKET_EXT_DIR_FLAGS,r[1]==F_SETFL,r[1]==F_SETFL?r[2]:0,fd,0,memory);
+    else r[0]=external_directory_rpc(POCKET_EXT_DIR_SYNC,nr==__NR_fdatasync,0,fd,0,memory);
+    scratch_free(memory,PATH_LIMIT,slot);return 1;
 }
 static long external_current_umask(char* scratch) {
     // Query /proc rather than temporarily changing the process-wide mask:
@@ -146,12 +146,12 @@ static int external_namespace_proxy_fd(int fd,char* scratch) {
 static int external_namespace_fd_dispatch(long nr,__u64* r) {
     if(!external_namespace_enabled || external_kernel_active() || (nr!=__NR_fstat && nr!=__NR_ftruncate))return 0;
     if(external_directory_fd_dispatch(nr,r))return 1;
-    long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(memory<0){r[0]=memory;return 1;}
-    char* scratch=(char*)memory;int handled=0;
+    int slot=-1;char* scratch=scratch_alloc(PATH_LIMIT,&slot);if(!scratch){r[0]=(uint64_t)-ENOMEM;return 1;}
+    int handled=0;
     if(external_namespace_proxy_fd((int)r[0],scratch)) {
         r[0]=external_namespace_rpc(nr==__NR_fstat?POCKET_EXT_FSTAT:POCKET_EXT_FTRUNCATE,0,0,0,nr==__NR_ftruncate?r[1]:0,0,0,(int)r[0],nr==__NR_fstat?r[1]:0,scratch);handled=1;
     }
-    raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);return handled;
+    scratch_free(scratch,PATH_LIMIT,slot);return handled;
 }
 // Only this process/current task FD namespace is an alias. The number is
 // never a provider inode: a registered carrier must still travel by SCM_RIGHTS.

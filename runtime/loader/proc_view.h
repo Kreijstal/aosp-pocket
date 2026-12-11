@@ -5,10 +5,30 @@
 #include <linux/memfd.h>
 
 #define PROC_VIEW_TAG "pocket-proc-v1:"
+#define PROC_VIEW_SCRATCH_TAG "pocket-proc-tmp"
 #define PROC_VIEW_LINE 32768
 #define PROC_VIEW_LIMIT (16*1024*1024)
 #define PROC_VIEW_SEALS (F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)
 #define PROC_VIEW_STAT_CHARS ((sizeof(struct stat)*8+5)/6)
+#define PROC_FD_BASE 896
+#define PROC_HINT_LIMIT 2048
+
+static uint64_t proc_view_bits[PROC_HINT_LIMIT/64];
+static int proc_view_high;
+
+static int proc_hint_get(int fd) {
+    if(fd<0)return 0;
+    if(fd<PROC_HINT_LIMIT)return (int)((__atomic_load_n(&proc_view_bits[fd>>6],__ATOMIC_ACQUIRE)>>(fd&63))&1ULL);
+    return __atomic_load_n(&proc_view_high,__ATOMIC_ACQUIRE)!=0;
+}
+static void proc_hint_set(int fd) {
+    if(fd<0)return;
+    if(fd<PROC_HINT_LIMIT)__atomic_fetch_or(&proc_view_bits[fd>>6],1ULL<<(fd&63),__ATOMIC_RELEASE);
+    else __atomic_fetch_add(&proc_view_high,1,__ATOMIC_RELEASE);
+}
+static void proc_hint_clear(int fd) {
+    if(fd>=0 && fd<PROC_HINT_LIMIT)__atomic_fetch_and(&proc_view_bits[fd>>6],~(1ULL<<(fd&63)),__ATOMIC_RELEASE);
+}
 
 static size_t proc_number(char* out,unsigned n) {
     char digits[16];size_t used=0;do {digits[used++]='0'+n%10;n/=10;}while(n);
@@ -71,16 +91,21 @@ static int proc_fd_info(int fd,char source[64],struct stat* st) {
     char path[64],link[384];proc_fd_path(fd,path);
     long size=raw(__NR_readlinkat,AT_FDCWD,(long)path,(long)link,sizeof(link)-1,0,0);
     if(size<=0 || size>=(long)sizeof(link)-1)return 0;link[size]=0;
-    if(!proc_decode_link(link,source,st))return 0;
+    int kind=proc_decode_link(link,source,st);
+    if(!kind)return 0;
     long seals=raw(__NR_fcntl,fd,F_GET_SEALS,0,0,0,0);
     // Android allows O_PATH to the file but may deny reopening app tmpfs
     // files for reading. O_PATH cannot query seals; the tag supplies metadata
     // only, and is deliberately not treated as a security credential.
     if(seals==-EBADF) {
         long flags=raw(__NR_fcntl,fd,F_GETFL,0,0,0,0);
-        if(flags>=0 && (flags&O_PATH))return 1;
+        if(flags>=0 && (flags&O_PATH))return kind;
     }
-    return seals>=0 && (seals&PROC_VIEW_SEALS)==PROC_VIEW_SEALS;
+    if(seals<0)return 0;
+    // Maps/smaps views stay unsealed so read() refreshes live VMAs on offset 0;
+    // proc_fd_dispatch and mmap trapping still enforce read-only semantics.
+    if(kind==1)return kind;
+    return (seals&PROC_VIEW_SEALS)==PROC_VIEW_SEALS?kind:0;
 }
 static size_t proc_translate_mapping(char* line,size_t size) {
     // Only change the pathname field of a maps/smaps header. Addresses,
@@ -151,8 +176,130 @@ static size_t proc_translate_fdinfo(char* line,size_t size,const struct stat* ta
     while(at<size && (line[at]==' ' || line[at]=='\t'))at++;
     at+=proc_unsigned(line+at,value,base);line[at++]='\n';return at;
 }
+static int proc_is_self_source(const char* source) {
+    long pid=raw(__NR_getpid,0,0,0,0,0,0);
+    if(pid<=0 || !equal(source,"/proc/",6))return 0;
+    char expected[24];size_t n=proc_number(expected,(unsigned)pid);
+    return equal(source+6,expected,n) && source[6+n]=='/';
+}
+static int proc_parse_range(const char* line,size_t size,uintptr_t* start,uintptr_t* end) {
+    size_t at=0;uintptr_t lo=0,hi=0;
+    while(at<size && line[at]!='-' && line[at]!=' ' && line[at]!='\t' && line[at]!='\n') {
+        char c=line[at++];unsigned d;
+        if(c>='0' && c<='9')d=(unsigned)(c-'0');
+        else if(c>='a' && c<='f')d=(unsigned)(c-'a'+10);
+        else if(c>='A' && c<='F')d=(unsigned)(c-'A'+10);
+        else return 0;
+        lo=(lo<<4)|d;
+    }
+    if(!at || at>=size || line[at++]!='-')return 0;
+    size_t hi_start=at;
+    while(at<size && line[at]!=' ' && line[at]!='\t' && line[at]!='\n') {
+        char c=line[at++];unsigned d;
+        if(c>='0' && c<='9')d=(unsigned)(c-'0');
+        else if(c>='a' && c<='f')d=(unsigned)(c-'a'+10);
+        else if(c>='A' && c<='F')d=(unsigned)(c-'A'+10);
+        else return 0;
+        hi=(hi<<4)|d;
+    }
+    if(at==hi_start || at>=size || (line[at]!=' ' && line[at]!='\t'))return 0;
+    *start=lo;*end=hi;return 1;
+}
+static long proc_populate_view(int output,const char* source) {
+    // Prefer a pre-allocated scratch arena slot (zero mmap/munmap and zero
+    // transient VMAs). Only fall back to a private memfd scratch mapping if
+    // all arena slots are simultaneously busy, suppressing its exact VMA.
+    const size_t need=PROC_VIEW_LINE+8192+16384;
+    size_t scratch_size=(need+page_size-1)&~(page_size-1);
+    int slot=-1;
+    char* base=scratch_alloc(scratch_size,&slot);
+    int transient=0;
+    if(!base)return -ENOMEM;
+    if(slot<0) {
+        // Scratch pool full; replace anonymous fallback with unmergeable memfd.
+        raw(__NR_munmap,(long)base,(long)scratch_size,0,0,0,0);
+        long sfd=raw(__NR_memfd_create,(long)PROC_VIEW_SCRATCH_TAG,MFD_CLOEXEC,0,0,0,0);
+        if(sfd<0)return sfd;
+        long rc=raw(__NR_ftruncate,sfd,(long)scratch_size,0,0,0,0);
+        long memory=rc<0?rc:raw(__NR_mmap,0,(long)scratch_size,PROT_READ|PROT_WRITE,MAP_SHARED,sfd,0);
+        raw(__NR_close,sfd,0,0,0,0,0);
+        if(memory<0)return memory;
+        base=(char*)memory;
+        transient=1;
+    }
+    long src=raw(__NR_openat,AT_FDCWD,(long)source,O_RDONLY|O_CLOEXEC,0,0,0);
+    long result=0;
+    if(src<0) {
+        if(src==-ENOENT || src==-ESRCH) {
+            raw(__NR_ftruncate,output,0,0,0,0,0);
+            raw(__NR_lseek,output,0,SEEK_SET,0,0,0);
+            result=0;
+        } else result=src;
+        goto done;
+    }
+    result=raw(__NR_ftruncate,output,0,0,0,0,0);
+    if(!result)result=raw(__NR_lseek,output,0,SEEK_SET,0,0,0);
+    if(result<0)goto done;
+    int is_self=transient && proc_is_self_source(source);
+    int skip_vma=0;
+    char* line=base;char* input=line+PROC_VIEW_LINE;char* outbuf=input+8192;
+    size_t used=0,out_used=0,total=0;
+    for(;;) {
+        long count=raw(__NR_read,src,(long)input,8192,0,0,0);
+        if(count==-EINTR)continue;
+        if(count<0) {result=count;goto done;}
+        if(!count)break;
+        if((size_t)count>PROC_VIEW_LIMIT-total) {result=-EFBIG;goto done;}
+        total+=(size_t)count;
+        for(long i=0;i<count;i++) {
+            if(used==PROC_VIEW_LINE) {result=-ENAMETOOLONG;goto done;}
+            line[used++]=input[i];
+            if(input[i]=='\n') {
+                if(is_self) {
+                    uintptr_t lo=0,hi=0;
+                    if(proc_parse_range(line,used,&lo,&hi))
+                        skip_vma=lo==(uintptr_t)base && hi==(uintptr_t)base+scratch_size;
+                }
+                if(!skip_vma) {
+                    size_t n=proc_translate_mapping(line,used);
+                    if(out_used+n>16384) {
+                        if(out_used) {result=proc_write_all(output,outbuf,out_used);out_used=0;if(result<0)goto done;}
+                        if(n>16384) {result=proc_write_all(output,line,n);if(result<0)goto done;}
+                        else {memcpy(outbuf,line,n);out_used=n;}
+                    } else {
+                        memcpy(outbuf+out_used,line,n);out_used+=n;
+                    }
+                }
+                used=0;
+            }
+        }
+    }
+    if(used) {
+        if(is_self) {
+            uintptr_t lo=0,hi=0;
+            if(proc_parse_range(line,used,&lo,&hi))
+                skip_vma=lo==(uintptr_t)base && hi==(uintptr_t)base+scratch_size;
+        }
+        if(!skip_vma) {
+            size_t n=proc_translate_mapping(line,used);
+            if(out_used) {result=proc_write_all(output,outbuf,out_used);out_used=0;if(result<0)goto done;}
+            result=proc_write_all(output,line,n);
+            if(result<0)goto done;
+        }
+    }
+    if(out_used) {result=proc_write_all(output,outbuf,out_used);if(result<0)goto done;}
+    result=raw(__NR_lseek,output,0,SEEK_SET,0,0,0);
+done:
+    if(src>=0)raw(__NR_close,src,0,0,0,0,0);
+    scratch_free(base,scratch_size,slot);
+    return result;
+}
 static long proc_open_view(int fd,int flags) {
     if(flags&O_PATH)return fd;
+    // Fast-path rejection for non-procfs descriptors: fstat is a direct fd
+    // lookup, avoiding /proc/self/fd/<N> readlinkat on every ordinary openat.
+    struct stat st;
+    if(raw(__NR_fstat,fd,(long)&st,0,0,0,0)<0 || !S_ISREG(st.st_mode) || (proc_dev && st.st_dev!=proc_dev))return fd;
     char fdpath[64],source[64];proc_fd_path(fd,fdpath);
     long count=raw(__NR_readlinkat,AT_FDCWD,(long)fdpath,(long)source,sizeof(source)-1,0,0);
     if(count<=0 || count>=(long)sizeof(source)-1)return fd;source[count]=0;
@@ -177,7 +324,7 @@ static long proc_open_view(int fd,int flags) {
     count=raw(__NR_readlinkat,AT_FDCWD,(long)exe,(long)target,sizeof(target)-1,0,0);
     if(count<=0 || count>=(long)sizeof(target)-1)return fd;target[count]=0;
     if(!prefix(target,pocket_loader_config.root,root_size))return fd;
-    long result=-EACCES,output=-1,memory=-1;
+    long result=-EACCES,output=-1;
 #ifdef POCKET_LOADER_DIAGNOSTICS
     char stage='a';
 #define PROC_STAGE(c) (stage=(c))
@@ -186,41 +333,55 @@ static long proc_open_view(int fd,int flags) {
 #endif
     if((flags&O_ACCMODE)!=O_RDONLY)goto done;
     PROC_STAGE('s');
-    struct stat st;result=raw(__NR_fstat,fd,(long)&st,0,0,0,0);if(result<0)goto done;
     char name[250];size_t head=sizeof(PROC_VIEW_TAG)-1,n=length(source,sizeof(source));
     if(head+PROC_VIEW_STAT_CHARS+1+n>=sizeof(name)) {result=-ENAMETOOLONG;goto done;}
     memcpy(name,PROC_VIEW_TAG,head);proc_encode_stat(name+head,&st);head+=PROC_VIEW_STAT_CHARS;
     name[head++]=':';memcpy(name+head,source,n+1);
     PROC_STAGE('c');output=raw(__NR_memfd_create,(long)name,MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0,0);
     if(output<0) {result=output;goto done;}
-    PROC_STAGE('m');memory=raw(__NR_mmap,0,PROC_VIEW_LINE+8192,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(memory<0) {result=memory;goto done;}
-    char* line=(char*)memory;char* input=line+PROC_VIEW_LINE;size_t used=0,total=0;
-    PROC_STAGE('r');for(;;) {
-        count=raw(__NR_read,fd,(long)input,8192,0,0,0);
-        if(count==-EINTR)continue;if(count<0) {result=count;goto done;}
-        if(!count)break;
-        if((size_t)count>PROC_VIEW_LIMIT-total) {result=-EFBIG;goto done;}total+=(size_t)count;
-        for(long i=0;i<count;i++) {
-            if(used==PROC_VIEW_LINE) {result=-ENAMETOOLONG;goto done;}
-            line[used++]=input[i];
-            if(input[i]=='\n') {
-                size_t n=kind==1?proc_translate_mapping(line,used):proc_translate_fdinfo(line,used,&target_stat,mount_id);
-                result=proc_write_all(output,line,n);used=0;if(result<0)goto done;
+    if(kind==2) {
+        char line[512],input[512];size_t used=0,total=0;
+        PROC_STAGE('r');for(;;) {
+            count=raw(__NR_read,fd,(long)input,sizeof(input),0,0,0);
+            if(count==-EINTR)continue;if(count<0) {result=count;goto done;}
+            if(!count)break;
+            if((size_t)count>PROC_VIEW_LIMIT-total) {result=-EFBIG;goto done;}total+=(size_t)count;
+            for(long i=0;i<count;i++) {
+                if(used==sizeof(line)) {result=-ENAMETOOLONG;goto done;}
+                line[used++]=input[i];
+                if(input[i]=='\n') {
+                    size_t out_n=proc_translate_fdinfo(line,used,&target_stat,mount_id);
+                    result=proc_write_all(output,line,out_n);used=0;if(result<0)goto done;
+                }
             }
         }
+        if(used) {
+            size_t out_n=proc_translate_fdinfo(line,used,&target_stat,mount_id);
+            result=proc_write_all(output,line,out_n);if(result<0)goto done;
+        }
+        PROC_STAGE('l');result=raw(__NR_fcntl,output,F_ADD_SEALS,PROC_VIEW_SEALS,0,0,0);if(result<0)goto done;
     }
-    if(used) {
-        size_t n=kind==1?proc_translate_mapping(line,used):proc_translate_fdinfo(line,used,&target_stat,mount_id);
-        result=proc_write_all(output,line,n);if(result<0)goto done;
-    }
-    PROC_STAGE('l');result=raw(__NR_fcntl,output,F_ADD_SEALS,PROC_VIEW_SEALS,0,0,0);if(result<0)goto done;
-    // Android can deny reopening an app's memfd through /proc/self/fd. Keep
-    // the sealed description and supply its read-only access semantics in the
-    // syscall layer. Kernel seals also reject writes outside that layer.
     PROC_STAGE('o');result=raw(__NR_lseek,output,0,SEEK_SET,0,0,0);if(result<0)goto done;
     result=raw(__NR_fcntl,output,F_SETFL,flags&O_NONBLOCK,0,0,0);if(result<0)goto done;
-    result=raw(__NR_fcntl,output,F_SETFD,(flags&O_CLOEXEC)?FD_CLOEXEC:0,0,0,0);if(result<0)goto done;
+    // Relocate proc-view fds to >= PROC_FD_BASE so seccomp-BPF allows read/write
+    // on ordinary fds (0..PROC_FD_BASE-1) at native kernel speed without SIGSYS.
+    if(!external_namespace_enabled && !external_files_enabled) {
+        long high=raw(__NR_fcntl,output,(flags&O_CLOEXEC)?F_DUPFD_CLOEXEC:F_DUPFD,PROC_FD_BASE,0,0,0);
+        if(high>=PROC_FD_BASE) {
+            raw(__NR_close,output,0,0,0,0,0);
+            output=high;
+        } else {
+            // Tiny RLIMIT_NOFILE fallback: materialize eagerly so low-fd kernel reads work.
+            if(kind==1) {
+                result=proc_populate_view((int)output,source);if(result<0)goto done;
+                result=raw(__NR_fcntl,output,F_ADD_SEALS,PROC_VIEW_SEALS,0,0,0);if(result<0)goto done;
+            }
+            result=raw(__NR_fcntl,output,F_SETFD,(flags&O_CLOEXEC)?FD_CLOEXEC:0,0,0,0);if(result<0)goto done;
+        }
+    } else {
+        result=raw(__NR_fcntl,output,F_SETFD,(flags&O_CLOEXEC)?FD_CLOEXEC:0,0,0,0);if(result<0)goto done;
+    }
+    proc_hint_set((int)output);
     result=output;output=-1;
 done:
 #ifdef POCKET_LOADER_DIAGNOSTICS
@@ -233,8 +394,27 @@ done:
 #undef PROC_STAGE
     raw(__NR_close,fd,0,0,0,0,0);
     if(output>=0)raw(__NR_close,output,0,0,0,0,0);
-    if(memory>=0)raw(__NR_munmap,memory,PROC_VIEW_LINE+8192,0,0,0,0);
     return result;
+}
+static void proc_prepare_exec(void) {
+    // Materialize inherited non-CLOEXEC maps/smaps views before execve so the
+    // new image sees the pre-exec address space without needing hint state.
+    for(unsigned w=0;w<PROC_HINT_LIMIT/64;w++) {
+        uint64_t mask=__atomic_load_n(&proc_view_bits[w],__ATOMIC_ACQUIRE);
+        while(mask) {
+            unsigned bit=(unsigned)__builtin_ctzll(mask);
+            mask&=mask-1;
+            int fd=(int)(w*64+bit);
+            long fdflags=raw(__NR_fcntl,fd,F_GETFD,0,0,0,0);
+            if(fdflags<0 || (fdflags&FD_CLOEXEC))continue;
+            char source[64];struct stat st;
+            if(proc_fd_info(fd,source,&st)!=1)continue;
+            struct stat actual;
+            if(raw(__NR_fstat,fd,(long)&actual,0,0,0,0)<0 || actual.st_size>0)continue;
+            long cur=raw(__NR_lseek,fd,0,SEEK_CUR,0,0,0);
+            if(proc_populate_view(fd,source)==0 && cur>0)raw(__NR_lseek,fd,cur,SEEK_SET,0,0,0);
+        }
+    }
 }
 static long proc_reopen_at(int dir,const char* path,int flags,long failure) {
     if(failure!=-EACCES || (flags&O_ACCMODE)!=O_RDONLY || (flags&O_NOFOLLOW))return failure;
@@ -245,13 +425,89 @@ static long proc_reopen_at(int dir,const char* path,int flags,long failure) {
     return fd<0?fd:proc_open_view((int)fd,flags);
 }
 static int proc_fd_dispatch(long nr,__u64* r) {
+    if(nr==__NR_read || nr==__NR_readv || nr==__NR_pread64 || nr==__NR_preadv || nr==__NR_preadv2) {
+        int fd=(int)r[0];
+        if(!proc_hint_get(fd))return 0;
+        char source[64];struct stat st;
+        if(proc_fd_info(fd,source,&st)!=1)return 0;
+        struct stat actual;
+        if(raw(__NR_fstat,fd,(long)&actual,0,0,0,0)==0) {
+            int uses_cur=(nr==__NR_read || nr==__NR_readv || (nr==__NR_preadv2 && (long)r[3]==-1));
+            long cur=raw(__NR_lseek,fd,0,SEEK_CUR,0,0,0);
+            int at_zero=uses_cur?(cur==0):(nr==__NR_pread64?(r[3]==0):(r[3]==0 && r[4]==0));
+            if(at_zero || actual.st_size==0) {
+                long rc=proc_populate_view(fd,source);
+                if(rc<0) {r[0]=(uint64_t)rc;return 1;}
+                if(cur>0)raw(__NR_lseek,fd,cur,SEEK_SET,0,0,0);
+            }
+        }
+        r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        return 1;
+    }
+    if(nr==__NR_close) {
+        int fd=(int)r[0];
+        if(proc_hint_get(fd)) {
+            if(fd>=0 && fd<PROC_HINT_LIMIT)proc_hint_clear(fd);
+            else if(fd>=PROC_HINT_LIMIT) {
+                char source[64];struct stat st;
+                if(proc_fd_info(fd,source,&st))__atomic_fetch_sub(&proc_view_high,1,__ATOMIC_RELEASE);
+            }
+        }
+        return 0;
+    }
+    if(nr==__NR_dup || nr==__NR_dup3) {
+        int oldfd=(int)r[0],newfd=nr==__NR_dup3?(int)r[1]:-1;
+        int old_hint=proc_hint_get(oldfd),new_hint=nr==__NR_dup3 && proc_hint_get(newfd);
+        if(!old_hint && !new_hint)return 0;
+        char source[64];struct stat st;
+        int kind=old_hint?proc_fd_info(oldfd,source,&st):0;
+        if(!kind && !new_hint)return 0;
+        if(kind==1 && nr==__NR_dup3 && !external_namespace_enabled && !external_files_enabled && newfd>=0 && newfd<PROC_FD_BASE) {
+            struct stat actual;
+            if(raw(__NR_fstat,oldfd,(long)&actual,0,0,0,0)==0 && actual.st_size==0) {
+                long cur=raw(__NR_lseek,oldfd,0,SEEK_CUR,0,0,0);
+                if(proc_populate_view(oldfd,source)==0 && cur>0)raw(__NR_lseek,oldfd,cur,SEEK_SET,0,0,0);
+            }
+        }
+        long rc;
+        if(kind && nr==__NR_dup && !external_namespace_enabled && !external_files_enabled) {
+            rc=raw(__NR_fcntl,oldfd,F_DUPFD,PROC_FD_BASE,0,0,0);
+            if(rc<0)rc=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        } else {
+            rc=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        }
+        if(rc>=0) {
+            if(kind)proc_hint_set((int)rc);
+            else if(new_hint)proc_hint_clear((int)rc);
+        }
+        r[0]=(uint64_t)rc;
+        return 1;
+    }
     int argument=0;
-    if(nr==__NR_fcntl) {if(r[1]!=F_GETFL)return 0;}
+    if(nr==__NR_fcntl) {
+        if(r[1]==F_DUPFD || r[1]==F_DUPFD_CLOEXEC) {
+            int oldfd=(int)r[0];
+            if(!proc_hint_get(oldfd))return 0;
+            char source[64];struct stat st;
+            int kind=proc_fd_info(oldfd,source,&st);
+            if(!kind)return 0;
+            long min_fd=(long)r[2];
+            if(!external_namespace_enabled && !external_files_enabled && min_fd<PROC_FD_BASE)min_fd=PROC_FD_BASE;
+            long rc=raw(nr,r[0],r[1],min_fd,r[3],r[4],r[5]);
+            if(rc<0 && min_fd!=(long)r[2])rc=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+            if(rc>=0)proc_hint_set((int)rc);
+            r[0]=(uint64_t)rc;
+            return 1;
+        }
+        if(r[1]!=F_GETFL)return 0;
+    }
     else if(nr==__NR_splice || nr==__NR_copy_file_range)argument=2;
     else if(nr!=__NR_write && nr!=__NR_writev && nr!=__NR_pwrite64 && nr!=__NR_pwritev &&
             nr!=__NR_pwritev2 && nr!=__NR_ftruncate && nr!=__NR_sendfile)return 0;
+    int fd=(int)r[argument];
+    if(!proc_hint_get(fd))return 0;
     char source[64];struct stat st;
-    if(!proc_fd_info((int)r[argument],source,&st))return 0;
+    if(!proc_fd_info(fd,source,&st))return 0;
     if(nr==__NR_fcntl) {long flags=raw(nr,r[0],F_GETFL,0,0,0,0);r[0]=flags<0?flags:(flags&~O_ACCMODE)|O_RDONLY;}
     else r[0]=(uint64_t)-EBADF;
     return 1;

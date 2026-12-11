@@ -35,6 +35,10 @@ __attribute__((section(".pocket_config"),used))
 struct PocketLoaderConfig pocket_loader_config={.magic="PCKELF01"};
 static size_t root_size;
 static size_t page_size;
+static unsigned host_uid;
+static dev_t proc_dev;
+static int external_files_enabled;
+static int external_namespace_enabled;
 static int guest_identity,data_alias,module_view,denylist_view,readonly_view;
 static int network_identity_enabled;
 // Android12L IVold REMOUNT_MODE_*; selected by zygote before dropping UID0.
@@ -56,6 +60,37 @@ void* memset(void* d,int v,size_t n) {unsigned char* a=d;for(size_t i=0;i<n;i++)
 static size_t length(const char* s,size_t limit) {size_t i=0;while(i<limit && s[i])i++;return i;}
 static int equal(const char* a,const char* b,size_t n) {for(size_t i=0;i<n;i++)if(a[i]!=b[i])return 0;return 1;}
 static long raw(long nr,long a,long b,long c,long d,long e,long f) {return pocket_raw_syscall(nr,a,b,c,d,e,f);}
+#define SCRATCH_SLOTS 32
+#define SCRATCH_SLOT_SIZE (96*1024)
+static uintptr_t scratch_arena;
+static uint32_t scratch_used_mask;
+static void scratch_init(void) {
+    long mem=raw(__NR_mmap,0,(long)(SCRATCH_SLOTS*SCRATCH_SLOT_SIZE),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if(mem>0) {
+        scratch_arena=(uintptr_t)mem;
+        scratch_used_mask=0;
+    }
+}
+static char* scratch_alloc(size_t size,int* slot_out) {
+    *slot_out=-1;
+    if(scratch_arena && size<=SCRATCH_SLOT_SIZE) {
+        uint32_t mask=__atomic_load_n(&scratch_used_mask,__ATOMIC_ACQUIRE);
+        while(mask!=~0U) {
+            unsigned i=(unsigned)__builtin_ctz(~mask);
+            if(__atomic_compare_exchange_n(&scratch_used_mask,&mask,mask|(1U<<i),1,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+                *slot_out=(int)i;
+                return (char*)(scratch_arena+(uintptr_t)i*SCRATCH_SLOT_SIZE);
+            }
+        }
+    }
+    long mem=raw(__NR_mmap,0,(long)size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    return mem<0?NULL:(char*)mem;
+}
+static void scratch_free(char* ptr,size_t size,int slot) {
+    if(!ptr)return;
+    if(slot>=0)__atomic_fetch_and(&scratch_used_mask,~(1U<<(unsigned)slot),__ATOMIC_RELEASE);
+    else raw(__NR_munmap,(long)ptr,(long)size,0,0,0,0);
+}
 __attribute__((noreturn)) static void fail(const char* message,long code) {
     raw(__NR_write,2,(long)"POCKET_LOADER_FAIL ",19,0,0,0);
     raw(__NR_write,2,(long)message,length(message,256),0,0,0);
@@ -69,15 +104,11 @@ __attribute__((noreturn)) static void fail(const char* message,long code) {
 static int prefix(const char* path,const char* p,size_t size) {
     return equal(path,p,size) && (!path[size] || path[size]=='/');
 }
-static long copy_path(char out[PATH_LIMIT],uintptr_t address) {
-    if(address>UINTPTR_MAX-PATH_LIMIT)return -EFAULT;
+static long copy_path_pipe(char out[PATH_LIMIT],uintptr_t address) {
     int pipes[2];long result=raw(__NR_pipe2,(long)pipes,O_CLOEXEC,0,0,0,0);
     if(result<0)return result;
     size_t used=0;result=-ENAMETOOLONG;
     while(used<PATH_LIMIT) {
-        // Do not read beyond a page boundary: a valid terminator can precede
-        // an inaccessible next page. Kernel copy_from_user checks readability,
-        // including PROT_NONE, without dereferencing application pointers here.
         size_t count=page_size-((address+used)&(page_size-1));
         if(count>PATH_LIMIT-used)count=PATH_LIMIT-used;
         long written=raw(__NR_write,pipes[1],address+used,count,0,0,0);
@@ -90,15 +121,45 @@ static long copy_path(char out[PATH_LIMIT],uintptr_t address) {
     }
 done:raw(__NR_close,pipes[0],0,0,0,0,0);raw(__NR_close,pipes[1],0,0,0,0,0);return result;
 }
-// read(2) performs a normal checked copy_to_user; unlike /proc/self/mem writes,
-// it cannot silently write through a read-only application buffer.
-static long copy_to_user(uintptr_t address,const char* bytes,size_t size) {
+static long copy_path(char out[PATH_LIMIT],uintptr_t address) {
+    if(address>UINTPTR_MAX-PATH_LIMIT)return -EFAULT;
+    long pid=raw(__NR_getpid,0,0,0,0,0,0);
+    size_t used=0;
+    while(used<PATH_LIMIT) {
+        size_t count=page_size-((address+used)&(page_size-1));
+        if(!used && count>256)count=256;
+        if(count>PATH_LIMIT-used)count=PATH_LIMIT-used;
+        struct iovec local={out+used,count};
+        struct iovec remote={(void*)(address+used),count};
+        long got=raw(__NR_process_vm_readv,pid,(long)&local,1,(long)&remote,1,0);
+        if(got==-ENOSYS || got==-EPERM || got==-EACCES)return copy_path_pipe(out,address);
+        if(got<=0)return got<0?got:-EFAULT;
+        for(long i=0;i<got;i++)if(!out[used+(size_t)i])return (long)used+i;
+        used+=(size_t)got;
+        if((size_t)got<count)return -EFAULT;
+    }
+    return -ENAMETOOLONG;
+}
+static long copy_to_user_pipe(uintptr_t address,const char* bytes,size_t size) {
     int pipes[2];long result=raw(__NR_pipe2,(long)pipes,O_CLOEXEC,0,0,0,0);
     if(result<0)return result;
     result=raw(__NR_write,pipes[1],(long)bytes,size,0,0,0);
     if(result==(long)size)result=raw(__NR_read,pipes[0],address,size,0,0,0);
     else if(result>=0)result=-EIO;
     raw(__NR_close,pipes[0],0,0,0,0,0);raw(__NR_close,pipes[1],0,0,0,0,0);return result;
+}
+// process_vm_writev uses FOLL_WRITE (without FOLL_FORCE), so read-only pages
+// return -EFAULT just like read(2) from a pipe, avoiding 5 syscalls per copy.
+static long copy_to_user(uintptr_t address,const char* bytes,size_t size) {
+    if(!size)return 0;
+    if(address>UINTPTR_MAX-size)return -EFAULT;
+    long pid=raw(__NR_getpid,0,0,0,0,0,0);
+    struct iovec local={(void*)bytes,size};
+    struct iovec remote={(void*)address,size};
+    long got=raw(__NR_process_vm_writev,pid,(long)&local,1,(long)&remote,1,0);
+    if(got==(long)size)return got;
+    if(got==-ENOSYS || got==-EPERM || got==-EACCES)return copy_to_user_pipe(address,bytes,size);
+    return got<0?got:-EFAULT;
 }
 // Latched once published. The Manager and Magisk setup remove a previous
 // boot's marker before init, so an incomplete tree never becomes active.
@@ -115,8 +176,7 @@ static const char* visible_path(char*);
 #include "path_map.h"
 // Bounded kernel-mediated copies: never dereference an application pointer in
 // the handler. Small records stay below PIPE_BUF so a pipe cannot deadlock.
-static long copy_from_user(void* out,uintptr_t source,size_t size) {
-    if(size>PATH_LIMIT || source>UINTPTR_MAX-size)return -EFAULT;
+static long copy_from_user_pipe(void* out,uintptr_t source,size_t size) {
     int pipes[2];long result=raw(__NR_pipe2,(long)pipes,O_CLOEXEC,0,0,0,0);
     if(result<0)return result;
     result=raw(__NR_write,pipes[1],source,size,0,0,0);
@@ -124,6 +184,17 @@ static long copy_from_user(void* out,uintptr_t source,size_t size) {
     else if(result>=0)result=-EFAULT;
     raw(__NR_close,pipes[0],0,0,0,0,0);raw(__NR_close,pipes[1],0,0,0,0,0);
     return result==(long)size?0:result;
+}
+static long copy_from_user(void* out,uintptr_t source,size_t size) {
+    if(size>PATH_LIMIT || source>UINTPTR_MAX-size)return -EFAULT;
+    if(!size)return 0;
+    long pid=raw(__NR_getpid,0,0,0,0,0,0);
+    struct iovec local={out,size};
+    struct iovec remote={(void*)source,size};
+    long got=raw(__NR_process_vm_readv,pid,(long)&local,1,(long)&remote,1,0);
+    if(got==(long)size)return 0;
+    if(got==-ENOSYS || got==-EPERM || got==-EACCES)return copy_from_user_pipe(out,source,size);
+    return got<0?got:-EFAULT;
 }
 #include "external_visible_path.h"
 static const char* visible_path(char* value) {
@@ -151,16 +222,41 @@ static void owner_path(const struct stat* st,char path[PATH_LIMIT]) {
     for(unsigned i=0;i<2;i++) {for(int j=15;j>=0;j--)path[at++]="0123456789abcdef"[(values[i]>>(j*4))&15];path[at++]='-';}
     path[at-1]=0;
 }
-static int app_owned(const struct stat* st) {return st->st_uid==(unsigned)raw(__NR_getuid,0,0,0,0,0,0);}
-__attribute__((noinline)) static void owner_read(struct stat* st) {
+static int app_owned(const struct stat* st) {return st->st_uid==host_uid;}
+#define OWNER_CACHE_SLOTS 512
+struct OwnerCacheEntry {uint64_t dev,ino;uint32_t uid,gid,seq;};
+static struct OwnerCacheEntry owner_cache[OWNER_CACHE_SLOTS];
+static unsigned owner_cache_slot(uint64_t dev,uint64_t ino) {
+    return (unsigned)(((dev*11400714819323198485ULL)^(ino*14029467366897019727ULL))&(OWNER_CACHE_SLOTS-1));
+}
+__attribute__((noinline)) static void owner_read_cached(struct stat* st,int cacheable_ro) {
     if(!guest_identity || !app_owned(st))return;
+    unsigned idx=owner_cache_slot((uint64_t)st->st_dev,(uint64_t)st->st_ino);
+    struct OwnerCacheEntry* e=&owner_cache[idx];
+    uint32_t s1=__atomic_load_n(&e->seq,__ATOMIC_ACQUIRE);
+    if(s1 && !(s1&1U)) {
+        uint64_t dev=e->dev,ino=e->ino;uint32_t uid=e->uid,gid=e->gid;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(__atomic_load_n(&e->seq,__ATOMIC_RELAXED)==s1 && dev==(uint64_t)st->st_dev && ino==(uint64_t)st->st_ino) {
+            st->st_uid=uid;st->st_gid=gid;return;
+        }
+    }
     char path[1280];owner_path(st,path);struct Owner owner;
     long fd=raw(__NR_openat,AT_FDCWD,(long)path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW,0,0,0);
     long size=fd<0?fd:raw(__NR_read,fd,(long)&owner,sizeof(owner),0,0,0);
     if(fd>=0)raw(__NR_close,fd,0,0,0,0,0);
-    st->st_uid=size==sizeof(owner) && owner.magic==0x504f434b?owner.uid:0;
-    st->st_gid=size==sizeof(owner) && owner.magic==0x504f434b?owner.gid:0;
+    unsigned uid=size==sizeof(owner) && owner.magic==0x504f434b?owner.uid:0;
+    unsigned gid=size==sizeof(owner) && owner.magic==0x504f434b?owner.gid:0;
+    st->st_uid=uid;st->st_gid=gid;
+    if(cacheable_ro) {
+        uint32_t s=__atomic_load_n(&e->seq,__ATOMIC_RELAXED);
+        if(!(s&1U) && __atomic_compare_exchange_n(&e->seq,&s,s+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            e->dev=(uint64_t)st->st_dev;e->ino=(uint64_t)st->st_ino;e->uid=uid;e->gid=gid;
+            __atomic_store_n(&e->seq,s+2,__ATOMIC_RELEASE);
+        }
+    }
 }
+static void owner_read(struct stat* st) {owner_read_cached(st,0);}
 __attribute__((noinline)) static long owner_write(struct stat* st,unsigned uid,unsigned gid) {
     if(!app_owned(st))return -EPERM;
     char path[1280];owner_path(st,path);
@@ -323,9 +419,9 @@ static int unix_send_path(long nr,__u64* r) {
     size_t offset=offsetof(struct sockaddr_un,sun_path);
     if(address.sun_family!=AF_UNIX || size<=offset || !address.sun_path[0])return 0;
     if(length(address.sun_path,size-offset)==size-offset){r[0]=(uint64_t)-ENAMETOOLONG;return 1;}
-    long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(memory<0){r[0]=memory;return 1;}
-    char* mapped=(char*)memory;rc=map_path(address.sun_path,mapped);
+    int slot=-1;char* mapped=scratch_alloc(PATH_LIMIT,&slot);
+    if(!mapped){r[0]=(uint64_t)-ENOMEM;return 1;}
+    rc=map_path(address.sun_path,mapped);
     size_t count=rc<0?0:length(mapped,PATH_LIMIT);
     if(!rc && count>=sizeof(address.sun_path))rc=-ENAMETOOLONG;
     if(!rc) {
@@ -333,7 +429,7 @@ static int unix_send_path(long nr,__u64* r) {
         if(nr==__NR_sendmsg){message.msg_name=&address;message.msg_namelen=size;rc=raw(nr,r[0],(long)&message,r[2],0,0,0);}
         else rc=raw(nr,r[0],r[1],r[2],r[3],(long)&address,size);
     }
-    raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);r[0]=rc;return 1;
+    scratch_free(mapped,PATH_LIMIT,slot);r[0]=rc;return 1;
 }
 static void path_call(long,__u64*,ucontext_t*);
 static void trapped(int signal,siginfo_t* info,void* opaque) {
@@ -342,7 +438,7 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
         fail("unexpected SIGSYS",info->si_syscall);
     long nr=info->si_syscall;
     if(readonly_fd_dispatch(nr,r))return;
-    if(ce_dispatch(nr,r,context))return;
+    if(ce_fd_dispatch(nr,r))return;
     if(proc_fd_dispatch(nr,r))return;
     if(external_directory_fd_dispatch(nr,r))return;
     if(external_namespace_fd_dispatch(nr,r))return;
@@ -441,13 +537,13 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
         return;
     }
     if(nr==__NR_getcwd) {
-        long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-        if(memory<0) {r[0]=memory;return;}
-        char* cwd=(char*)memory;long rc=raw(nr,memory,PATH_LIMIT,0,0,0,0);
+        int slot=-1;char* cwd=scratch_alloc(PATH_LIMIT,&slot);
+        if(!cwd) {r[0]=(uint64_t)-ENOMEM;return;}
+        long rc=raw(nr,(long)cwd,PATH_LIMIT,0,0,0,0);
         if(rc>0) {const char* value=external_lower_view(cwd,external_namespace_enabled);
             if(!value)value=visible_path(cwd);size_t size=length(value,PATH_LIMIT)+1;
             rc=size>r[1]?-ERANGE:copy_to_user(r[0],value,size);}
-        raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);r[0]=rc;return;
+        scratch_free(cwd,PATH_LIMIT,slot);r[0]=rc;return;
     }
     if(nr==__NR_bind || nr==__NR_connect) {
         if(nr==__NR_connect) {
@@ -464,9 +560,9 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
         if(address.sun_family==AF_UNIX && r[2]>offsetof(struct sockaddr_un,sun_path) && address.sun_path[0]) {
             size_t size=r[2]-offsetof(struct sockaddr_un,sun_path);
             if(length(address.sun_path,size)==size) {r[0]=(uint64_t)-ENAMETOOLONG;return;}
-            long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-            if(memory<0) {r[0]=memory;return;}
-            char* mapped=(char*)memory;rc=map_path(address.sun_path,mapped);
+            int slot=-1;char* mapped=scratch_alloc(PATH_LIMIT,&slot);
+            if(!mapped) {r[0]=(uint64_t)-ENOMEM;return;}
+            rc=map_path(address.sun_path,mapped);
             size_t n=rc<0?0:length(mapped,PATH_LIMIT);
             if(!rc && n>=sizeof(address.sun_path))rc=-ENAMETOOLONG;
             if(!rc) {
@@ -480,7 +576,7 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
                     if(rc<0)raw(__NR_shutdown,r[0],SHUT_RDWR,0,0,0,0);
                 }
             }
-            raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);r[0]=rc;return;
+            scratch_free(mapped,PATH_LIMIT,slot);r[0]=rc;return;
         }
         r[0]=raw(nr,r[0],r[1],r[2],0,0,0);return;
     }
@@ -508,21 +604,29 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
         r[0]=rc<0?rc:owner_change(&st,r[1],r[2]);return;
     }
     if(nr==__NR_fstat) {
-        struct stat st;long rc=raw(nr,r[0],(long)&st,0,0,0,0);
-        if(!rc) {proc_stat_view((int)r[0],&st);owner_read(&st);}
-        r[0]=rc<0?rc:copy_to_user(r[1],(const char*)&st,sizeof(st))<0?-EFAULT:0;return;
+        // Let the kernel validate & write user buffer r[1] directly; if it
+        // succeeds, r[1] is proven mapped and writable so no pipe copy is needed.
+        long rc=raw(nr,r[0],r[1],0,0,0,0);
+        if(!rc) {
+            struct stat st,orig;
+            memcpy(&st,(const void*)(uintptr_t)r[1],sizeof(st));
+            orig=st;
+            proc_stat_view((int)r[0],&st);
+            owner_read(&st);
+            if(!equal((const char*)&st,(const char*)&orig,sizeof(st)))
+                memcpy((void*)(uintptr_t)r[1],&st,sizeof(st));
+        }
+        r[0]=rc;return;
     }
     path_call(nr,r,context);
 }
 __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t* context,char* scratch);
 __attribute__((noinline)) static void path_call(long nr,__u64* r,ucontext_t* context) {
-    // A trap can occur inside ART's handler on a small alternate stack.
-    // Keep handler frames small; large, private buffers never use that stack.
     const size_t size=8*PATH_LIMIT;
-    long memory=raw(__NR_mmap,0,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(memory<0) {r[0]=memory;return;}
-    path_dispatch(nr,r,context,(char*)memory);
-    raw(__NR_munmap,memory,size,0,0,0,0);
+    int slot=-1;char* memory=scratch_alloc(size,&slot);
+    if(!memory) {r[0]=(uint64_t)-ENOMEM;return;}
+    path_dispatch(nr,r,context,memory);
+    scratch_free(memory,size,slot);
 }
 __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t* context,char* scratch) {
     if(nr==__NR_utimensat && !r[1]) {
@@ -536,7 +640,8 @@ __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t*
     // Long-lived init execs services after Magisk publishes the view.
     if(nr==__NR_execve || nr==__NR_execveat)module_view_check();
     unsigned parentProbe=0;
-    long status=copy_path(original,r[argument]);
+    long status=(nr==__NR_newfstatat && (r[3]&AT_EMPTY_PATH) && !r[1])?(original[0]=0,0):copy_path(original,r[argument]);
+    if(status>=0 && ce_path_dispatch(nr,r,context,original,status))return;
     if(status>=0)status=denylist_view?denylist_at(argument?(int)r[argument-1]:AT_FDCWD,original,mapped,scratch+3*PATH_LIMIT):map_path_parent_probe(original,mapped,external_namespace_enabled,&parentProbe);
     if(status<0) {r[0]=status;return;}
     if(denylist_view && denylist_resolved(argument?(int)r[argument-1]:AT_FDCWD,mapped,scratch+3*PATH_LIMIT)){r[0]=(uint64_t)-ENOENT;return;}
@@ -574,22 +679,29 @@ __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t*
         r[0]=status<0?status:owner_change(&st,r[2],r[3]);return;
     }
     if(nr==__NR_newfstatat) {
-        struct stat st;status=raw(nr,a[0],a[1],(long)&st,a[3],0,0);
-        if(!status && !(a[3]&AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) && !st.st_nlink) {
-            if(!mapped[0] && (a[3]&AT_EMPTY_PATH))proc_stat_view((int)a[0],&st);
-            else {
-                long fd=raw(__NR_openat,a[0],a[1],O_PATH|O_CLOEXEC,0,0,0);
-                if(fd>=0) {proc_stat_view((int)fd,&st);raw(__NR_close,fd,0,0,0,0,0);}
+        status=raw(nr,a[0],a[1],r[2],a[3],0,0);
+        if(!status) {
+            struct stat st,orig;
+            memcpy(&st,(const void*)(uintptr_t)r[2],sizeof(st));
+            orig=st;
+            if(!(a[3]&AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) && !st.st_nlink) {
+                if(!mapped[0] && (a[3]&AT_EMPTY_PATH))proc_stat_view((int)a[0],&st);
+                else {
+                    long fd=raw(__NR_openat,a[0],a[1],O_PATH|O_CLOEXEC,0,0,0);
+                    if(fd>=0) {proc_stat_view((int)fd,&st);raw(__NR_close,fd,0,0,0,0,0);}
+                }
             }
+            // Magisk's preinit partition: setup.sh backs it with a persistent
+            // directory and leaves this regular file as its node, since the app
+            // cannot create block devices. The node reports its backing filesystem.
+            if(S_ISREG(st.st_mode) && equal(original,PREINIT_NODE,sizeof(PREINIT_NODE))) {
+                st.st_mode=S_IFBLK|(st.st_mode&07777);st.st_rdev=st.st_dev;st.st_size=0;
+            }
+            owner_read_cached(&st,readonly_view && readonly_physical(mapped));
+            if(!equal((const char*)&st,(const char*)&orig,sizeof(st)))
+                memcpy((void*)(uintptr_t)r[2],&st,sizeof(st));
         }
-        // Magisk's preinit partition: setup.sh backs it with a persistent
-        // directory and leaves this regular file as its node, since the app
-        // cannot create block devices. The node reports its backing filesystem.
-        if(!status && S_ISREG(st.st_mode) && equal(original,PREINIT_NODE,sizeof(PREINIT_NODE))) {
-            st.st_mode=S_IFBLK|(st.st_mode&07777);st.st_rdev=st.st_dev;st.st_size=0;
-        }
-        if(!status)owner_read(&st);
-        r[0]=status<0?status:copy_to_user(r[2],(const char*)&st,sizeof(st))<0?-EFAULT:0;return;
+        r[0]=status;return;
     }
     if(nr==__NR_readlinkat) {
         if(!r[3] || r[3]>INT32_MAX) {r[0]=(uint64_t)-EINVAL;return;}
@@ -643,6 +755,7 @@ __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t*
         env[count++]=(uintptr_t)state;if(request)env[count++]=(uintptr_t)request;env[count]=0;a[nr==__NR_execve?2:3]=(long)env;
         status=raw(__NR_rt_sigprocmask,SIG_SETMASK,(long)&context->uc_sigmask,0,8,0,0);
         if(status<0) {r[0]=status;return;}
+        proc_prepare_exec();
         r[0]=raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);return;
     }
     int created=0;struct stat old;
@@ -669,7 +782,7 @@ static void install_handler(void) {
 }
 #include "mmap_filter.h"
 static void install_filter(void) {
-    struct sock_filter code[320];unsigned used=0;
+    struct sock_filter code[384];unsigned used=0;
 #define STMT(c,k) do {code[used++]=(struct sock_filter)BPF_STMT(c,k);}while(0)
 #define JUMP(c,k,t,f) do {code[used++]=(struct sock_filter)BPF_JUMP(c,k,t,f);}while(0)
     STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,arch));
@@ -681,6 +794,41 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JGE|BPF_K,LOADER_WINDOW,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr));
+    // Hot-path BPF filters first when external_namespace_enabled and
+    // external_files_enabled are off: allow read/write on fds < PROC_FD_BASE,
+    // non-Binder ioctls, and F_GETFD / low-fd F_GETFL directly in the kernel.
+    if(!external_namespace_enabled && !external_files_enabled) {
+        const unsigned proc_rw[]={__NR_read,__NR_write,__NR_pread64,__NR_readv,__NR_writev,
+            __NR_pwrite64,__NR_preadv,__NR_preadv2,__NR_pwritev,__NR_pwritev2};
+        const unsigned count=sizeof(proc_rw)/sizeof(proc_rw[0]);
+        for(unsigned i=0;i+1<count;i++)JUMP(BPF_JMP|BPF_JEQ|BPF_K,proc_rw[i],(unsigned char)(count-1-i),0);
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,proc_rw[count-1],0,6);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])+4);
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,2);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0]));
+        JUMP(BPF_JMP|BPF_JGE|BPF_K,PROC_FD_BASE,0,1);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_ioctl,0,4);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1]));
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)BINDER_WRITE_READ,0,1);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_fcntl,0,11);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])+4);
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,7);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1]));
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_GETFD,6,0);
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_GETFL,0,4);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])+4);
+        JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,2);
+        STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0]));
+        JUMP(BPF_JMP|BPF_JGE|BPF_K,PROC_FD_BASE,0,1);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
+        STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    }
     for(unsigned i=0;i<sizeof(pocket_mmap_filter)/sizeof(*pocket_mmap_filter);i++)
         code[used++]=pocket_mmap_filter[i];
     // An opt-in getpid argument distinguishes our filter from host filters.
@@ -698,10 +846,10 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JEQ|BPF_K,AF_INET6,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
-    const unsigned numbers[]={__NR_ioctl,__NR_close,__NR_dup,__NR_dup3,__NR_fcntl,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
+    const unsigned numbers[]={__NR_close,__NR_dup,__NR_dup3,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
         __NR_getdents64,__NR_fchmod,__NR_fsync,__NR_fdatasync,
         __NR_fstatfs,__NR_fgetxattr,__NR_fsetxattr,__NR_flistxattr,__NR_fremovexattr,
-        __NR_sendto,__NR_sendmsg,__NR_sendmmsg,__NR_write,__NR_writev,__NR_pwrite64,__NR_pwritev,__NR_pwritev2,__NR_ftruncate,__NR_sendfile,__NR_splice,__NR_copy_file_range,
+        __NR_sendto,__NR_sendmsg,__NR_sendmmsg,__NR_ftruncate,__NR_sendfile,__NR_splice,__NR_copy_file_range,
         __NR_execve,__NR_execveat,__NR_rt_sigaction,__NR_rt_sigprocmask,__NR_getcwd,__NR_chdir,__NR_fchdir,
         __NR_mkdirat,__NR_unlinkat,__NR_renameat,__NR_renameat2,__NR_linkat,__NR_symlinkat,
         __NR_fchmodat,__NR_fchownat,__NR_utimensat,__NR_truncate,__NR_mknodat,
@@ -714,8 +862,17 @@ static void install_filter(void) {
         JUMP(BPF_JMP|BPF_JEQ|BPF_K,numbers[i],0,1);
         STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
     }
+    if(external_namespace_enabled || external_files_enabled) {
+        const unsigned hotNumbers[]={__NR_ioctl,__NR_fcntl,
+            __NR_read,__NR_readv,__NR_pread64,__NR_preadv,__NR_preadv2,
+            __NR_write,__NR_writev,__NR_pwrite64,__NR_pwritev,__NR_pwritev2};
+        for(unsigned i=0;i<sizeof(hotNumbers)/sizeof(hotNumbers[0]);i++) {
+            JUMP(BPF_JMP|BPF_JEQ|BPF_K,hotNumbers[i],0,1);
+            STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
+        }
+    }
     if(external_namespace_enabled) {
-        const unsigned directoryNumbers[]={__NR_read,__NR_readv,__NR_pread64,__NR_preadv,__NR_preadv2,__NR_lseek,
+        const unsigned directoryNumbers[]={__NR_lseek,
             __NR_getsockopt,__NR_setsockopt,__NR_listen,__NR_accept,__NR_accept4,__NR_shutdown,__NR_recvfrom,__NR_recvmsg,__NR_recvmmsg};
         for(unsigned i=0;i<sizeof(directoryNumbers)/sizeof(directoryNumbers[0]);i++) {
             JUMP(BPF_JMP|BPF_JEQ|BPF_K,directoryNumbers[i],0,1);
@@ -806,6 +963,10 @@ uintptr_t pocket_loader_start(uintptr_t* stack) {
     }
     if(!base || (page!=4096 && page!=16384))fail("auxv",-ENOEXEC);
     page_size=page;
+    host_uid=(unsigned)raw(__NR_getuid,0,0,0,0,0,0);
+    struct stat proc_stat;
+    if(raw(__NR_newfstatat,AT_FDCWD,(long)"/proc",(long)&proc_stat,0,0,0)==0)proc_dev=proc_stat.st_dev;
+    scratch_init();
     char data_path[1280];memcpy(data_path,pocket_loader_config.root,root_size);
     memcpy(data_path+root_size,"/system-data",13);struct stat data_stat;
     data_alias=raw(__NR_newfstatat,AT_FDCWD,(long)data_path,(long)&data_stat,0,0,0)==0 && S_ISDIR(data_stat.st_mode);
@@ -825,6 +986,7 @@ uintptr_t pocket_loader_start(uintptr_t* stack) {
         if(config>=0){if(raw(__NR_read,config,(long)&ce_fuse_device,sizeof(ce_fuse_device),0,0,0)!=(long)sizeof(ce_fuse_device))ce_fuse_device=0;raw(__NR_close,config,0,0,0,0,0);}
     }
     module_view_check();external_files_start();
+    if(ce_enabled)ce_seed_hints();
     binder_publish_identity();
     install_handler();
     if(pocket_filter_probe(PROBE_INPUT)!=PROBE_OUTPUT)install_filter();

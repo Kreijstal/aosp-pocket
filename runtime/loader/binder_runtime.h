@@ -13,6 +13,22 @@ struct PocketBinderFd {int key,state;uint32_t manager;uintptr_t node,cookie;};
 static struct PocketBinderFd binder_fds[POCKET_BINDER_FDS];
 static struct {int tid,depth;} binder_host_threads[64];
 static int binder_owner_pid;
+static int binder_any_fd;
+static int binder_any_death;
+#define BINDER_HINT_LIMIT 2048
+static uint64_t binder_death_bits[BINDER_HINT_LIMIT/64];
+static int binder_death_high;
+static void binder_death_hint_set(int fd) {
+ if(fd<0)return;
+ __atomic_store_n(&binder_any_death,1,__ATOMIC_RELEASE);
+ if(fd<BINDER_HINT_LIMIT)__atomic_fetch_or(&binder_death_bits[fd>>6],1ULL<<(fd&63),__ATOMIC_RELEASE);
+ else __atomic_store_n(&binder_death_high,1,__ATOMIC_RELEASE);
+}
+static int binder_death_hint_get(int fd) {
+ if(fd<0 || !__atomic_load_n(&binder_any_death,__ATOMIC_ACQUIRE))return 0;
+ if(fd<BINDER_HINT_LIMIT)return (int)((__atomic_load_n(&binder_death_bits[fd>>6],__ATOMIC_ACQUIRE)>>(fd&63))&1ULL);
+ return __atomic_load_n(&binder_death_high,__ATOMIC_ACQUIRE)!=0;
+}
 // Death-notification protocol guard. Kernel Binder delivers exactly one
 // BR_CLEAR_DEATH_NOTIFICATION_DONE per BC_CLEAR_DEATH_NOTIFICATION, and never
 // while a BR_DEAD_BINDER for the same cookie awaits BC_DEAD_BINDER_DONE.
@@ -32,7 +48,7 @@ static unsigned binder_death_cursor;
 static void binder_reset_after_fork(void) {
  int pid=(int)raw(__NR_getpid,0,0,0,0,0,0);
  if(binder_owner_pid!=pid){memset(binder_fds,0,sizeof(binder_fds));memset(binder_host_threads,0,sizeof(binder_host_threads));
-  memset(binder_deaths,0,sizeof(binder_deaths));binder_death_lock=0;binder_death_withheld=0;binder_death_cursor=0;binder_owner_pid=pid;}
+  memset(binder_deaths,0,sizeof(binder_deaths));binder_death_lock=0;binder_death_withheld=0;binder_death_cursor=0;binder_any_fd=0;binder_any_death=0;memset(binder_death_bits,0,sizeof(binder_death_bits));binder_death_high=0;binder_owner_pid=pid;}
 }
 static void binder_death_acquire(void) {
  while(__atomic_exchange_n(&binder_death_lock,1,__ATOMIC_ACQUIRE)){struct timespec wait={0,50000};raw(__NR_nanosleep,(long)&wait,0,0,0,0,0);}
@@ -54,7 +70,7 @@ static struct PocketBinderDeath* binder_death_find(int fd,binder_uintptr_t cooki
   if(!d->clears && !d->dead)free_slot=d;
  }
  if(!free_slot)return 0;
- free_slot->key=fd+1;free_slot->cookie=cookie;free_slot->clears=free_slot->dead=0;return free_slot;
+ free_slot->key=fd+1;free_slot->cookie=cookie;free_slot->clears=free_slot->dead=0;binder_death_hint_set(fd);return free_slot;
 }
 static void binder_death_idle(struct PocketBinderDeath*d){(void)d;}
 static void binder_death_forget_fd(int fd) {
@@ -131,14 +147,27 @@ static void binder_publish_identity(void) {
  if(fd>=0){raw(__NR_write,fd,(long)&record,sizeof(record),0,0,0);raw(__NR_close,fd,0,0,0,0,0);}
 }
 static struct PocketBinderFd* binder_find(int fd,int create) {
+ if(!create && !__atomic_load_n(&binder_any_fd,__ATOMIC_ACQUIRE))return 0;
  binder_reset_after_fork();if(fd<0 || fd==INT32_MAX)return 0;
  for(unsigned i=0;i<POCKET_BINDER_FDS;i++)if(__atomic_load_n(&binder_fds[i].key,__ATOMIC_ACQUIRE)==fd+1)return binder_fds+i;
  if(create)for(unsigned i=0;i<POCKET_BINDER_FDS;i++){int zero=0;
-  if(__atomic_compare_exchange_n(&binder_fds[i].key,&zero,fd+1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return binder_fds+i;
+  if(__atomic_compare_exchange_n(&binder_fds[i].key,&zero,fd+1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
+   __atomic_store_n(&binder_any_fd,1,__ATOMIC_RELEASE);return binder_fds+i;
+  }
  }
  return 0;
 }
-static void binder_closed(int fd) {binder_reset_after_fork();binder_death_forget_fd(fd);struct PocketBinderFd*f=binder_find(fd,0);if(f){f->manager=0;f->state=0;f->node=f->cookie=0;__atomic_store_n(&f->key,0,__ATOMIC_RELEASE);}}
+static void binder_closed(int fd) {
+ int has_fd=__atomic_load_n(&binder_any_fd,__ATOMIC_ACQUIRE);
+ int has_death=binder_death_hint_get(fd);
+ if(!has_fd && !has_death)return;
+ binder_reset_after_fork();
+ if(has_death)binder_death_forget_fd(fd);
+ if(has_fd){
+  struct PocketBinderFd*f=binder_find(fd,0);
+  if(f){f->manager=0;f->state=0;f->node=f->cookie=0;__atomic_store_n(&f->key,0,__ATOMIC_RELEASE);}
+ }
+}
 static int64_t binder_time(void){struct timespec ts;if(raw(__NR_clock_gettime,1,(long)&ts,0,0,0,0)<0)return 0;return ts.tv_sec*1000+ts.tv_nsec/1000000;}
 static long binder_write(int fd,const void*data,size_t size) {
  size_t at=0;for(unsigned tries=0;at<size && tries<64;tries++){
@@ -340,10 +369,13 @@ static long binder_filter_read(int fd,struct PocketBinderFd*f,struct binder_writ
 static long binder_ioctl(int fd,uintptr_t user) {
  struct binder_write_read rw;long rc=copy_from_user(&rw,user,sizeof(rw));if(rc<0)return rc;
  if(rw.write_consumed>rw.write_size || rw.write_size>POCKET_BINDER_CAP)return -E2BIG;
- long mem=0;struct binder_write_read original=rw;struct PocketBinderStage*stages=NULL;
- if(rw.write_size){mem=raw(__NR_mmap,0,rw.write_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(mem<0)return mem;
-  rc=binder_copy_from_user((void*)mem,rw.write_buffer,rw.write_size);if(rc<0)goto done;
-  char*bytes=(char*)mem;
+ char small_w[1024];char* wbuf=0;int wslot=-1;
+ struct binder_write_read original=rw;struct PocketBinderStage*stages=NULL;
+ if(rw.write_size){
+  if(rw.write_size<=sizeof(small_w))wbuf=small_w;
+  else {wbuf=scratch_alloc(rw.write_size,&wslot);if(!wbuf)return -ENOMEM;}
+  rc=binder_copy_from_user(wbuf,rw.write_buffer,rw.write_size);if(rc<0)goto done;
+  char*bytes=wbuf;
   for(size_t at=0;at<rw.write_size;){size_t start=at;uint32_t command;if(rw.write_size-at<4){rc=-EINVAL;goto done;}memcpy(&command,bytes+at,4);at+=4;
    size_t size=_IOC_SIZE(command);if(size>rw.write_size-at){rc=-EINVAL;goto done;}
    if(start<rw.write_consumed && at+size>rw.write_consumed){rc=-EINVAL;goto done;}
@@ -356,21 +388,21 @@ static long binder_ioctl(int fd,uintptr_t user) {
    }
    at+=size;
   }
-  rw.write_buffer=(uintptr_t)mem;
-  binder_death_writes(fd,(const char*)mem,rw.write_consumed,rw.write_size,1);
+  rw.write_buffer=(uintptr_t)wbuf;
+  binder_death_writes(fd,(const char*)wbuf,rw.write_consumed,rw.write_size,1);
  }
  rc=raw(__NR_ioctl,fd,BINDER_WRITE_READ,(long)&rw,0,0,0);
- if(mem && rw.write_consumed<rw.write_size) {
+ if(wbuf && rw.write_consumed<rw.write_size) {
   size_t from=original.write_consumed>rw.write_consumed?original.write_consumed:rw.write_consumed;
   // Commands are atomic; resume at the first boundary at or after "from".
   size_t at=original.write_consumed;
-  for(;at<from && at+4<=rw.write_size;){uint32_t command;memcpy(&command,(char*)mem+at,4);at+=4+_IOC_SIZE(command);}
-  if(at<rw.write_size)binder_death_writes(fd,(const char*)mem,at,rw.write_size,-1);
+  for(;at<from && at+4<=rw.write_size;){uint32_t command;memcpy(&command,wbuf+at,4);at+=4+_IOC_SIZE(command);}
+  if(at<rw.write_size)binder_death_writes(fd,wbuf,at,rw.write_size,-1);
  }
  {long filtered=binder_filter_read(fd,binder_find(fd,0),&rw);if(filtered<0){rc=filtered;goto done;}}
  rw.write_buffer=original.write_buffer;
  {long copied=copy_to_user(user,(const char*)&rw,sizeof(rw));if(copied<0)rc=copied;}
- done:binder_free_stages(stages);if(mem>0)raw(__NR_munmap,mem,original.write_size,0,0,0,0);return rc;
+ done:binder_free_stages(stages);if(wbuf && wbuf!=small_w)scratch_free(wbuf,original.write_size,wslot);return rc;
 }
 static int binder_dispatch(long nr,__u64*r) {
  if(!guest_identity)return 0;

@@ -92,9 +92,9 @@ static long readonly_path_check(long nr,long* a,char* scratch) {
 static int readonly_fd_dispatch(long nr,__u64* r) {
     if(!readonly_view || !(nr==__NR_ftruncate || nr==__NR_fchmod || nr==__NR_fchown ||
         nr==__NR_fsetxattr || nr==__NR_fremovexattr))return 0;
-    long memory=raw(__NR_mmap,0,PATH_LIMIT,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if(memory<0){r[0]=memory;return 1;}
-    int blocked=readonly_fd((int)r[0],(char*)memory);
-    raw(__NR_munmap,memory,PATH_LIMIT,0,0,0,0);
+    int slot=-1;char* memory=scratch_alloc(PATH_LIMIT,&slot);
+    if(!memory){r[0]=(uint64_t)-ENOMEM;return 1;}
+    int blocked=readonly_fd((int)r[0],memory);
+    scratch_free(memory,PATH_LIMIT,slot);
     if(blocked)r[0]=(uint64_t)-EROFS;return blocked;
 }
