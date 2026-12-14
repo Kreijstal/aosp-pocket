@@ -67,7 +67,8 @@ def build_camera(ndk):
     includes += [CACHE / 'system-core' / name / 'include' for name in ('libutils', 'libcutils', 'libsystem', 'libsync')]
     llvm = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
     clang = llvm / 'aarch64-linux-android32-clang++'
-    flags = ['-DPOCKET_GUEST_API=32', '-D_LIBCPP_SUPPORT_XLOCALE_POSIX_L_FALLBACK_H', '-nostdinc++',
+    flags = ['-DPOCKET_GUEST_API=32', '-D_LIBCPP_SUPPORT_XLOCALE_POSIX_L_FALLBACK_H',
+             '-DPAGE_SIZE=((size_t)getpagesize())', '-nostdinc++',
              '-isystem', CACHE / 'libcxx/include', '-std=gnu++17', '-O2', '-fPIC', '-fno-rtti',
              '-Wall', '-Wno-unused-parameter', '-Wno-unused-private-field', '-Wno-deprecated-declarations',
              '-Wno-unused-variable', '-Wno-unused-function', '-Wno-format', '-Wno-missing-field-initializers',

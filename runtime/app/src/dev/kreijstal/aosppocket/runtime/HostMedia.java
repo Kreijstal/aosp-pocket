@@ -58,6 +58,25 @@ final class HostMedia {
             Integer facing=c.get(CameraCharacteristics.LENS_FACING),orientation=c.get(CameraCharacteristics.SENSOR_ORIENTATION);
             text.append("camera ").append(id).append(' ').append(facing==null?CameraCharacteristics.LENS_FACING_EXTERNAL:facing)
                 .append(' ').append(orientation==null?0:orientation).append('\n');
+            Integer hwLevel=c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
+            if(hwLevel!=null)text.append("hw_level ").append(hwLevel).append('\n');
+            Integer tsSource=c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+            if(tsSource!=null)text.append("timestamp_source ").append(tsSource).append('\n');
+            Integer focusCal=c.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
+            if(focusCal!=null)text.append("focus_cal ").append(focusCal).append('\n');
+            Boolean flash=c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            if(flash!=null)text.append("flash ").append(flash?1:0).append('\n');
+            android.util.SizeF phys=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if(phys!=null && phys.getWidth()>0f && phys.getHeight()>0f)
+                text.append(String.format(Locale.US,"physical_size %.6f %.6f\n",phys.getWidth(),phys.getHeight()));
+            float[] focals=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            if(focals!=null)for(float f:focals)if(f>0f)text.append(String.format(Locale.US,"focal_length %.6f\n",f));
+            float[] apertures=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+            if(apertures!=null)for(float a:apertures)if(a>0f)text.append(String.format(Locale.US,"aperture %.6f\n",a));
+            Float minFocus=c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            if(minFocus!=null && minFocus>=0f)text.append(String.format(Locale.US,"min_focus_distance %.6f\n",minFocus));
+            Float hyperfocal=c.get(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE);
+            if(hyperfocal!=null && hyperfocal>=0f)text.append(String.format(Locale.US,"hyperfocal_distance %.6f\n",hyperfocal));
             for(Size s:sizes)text.append("size ").append(s.getWidth()).append(' ').append(s.getHeight()).append(' ')
                 .append(map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,s)).append('\n');
             android.util.Range<Integer>[] ranges=c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);

@@ -13,7 +13,7 @@ root = Path(sys.argv[1]) / 'camera/device/3.4/default'
 path = root / 'ExternalCameraDeviceSession.cpp'
 text = path.read_text()
 text = edit(text, path.name, [
-('#include "ExternalCameraDeviceSession.h"\n', '#include "ExternalCameraDeviceSession.h"\n#include "host_camera.h"\n'),
+('#include "ExternalCameraDeviceSession.h"\n', '#include "ExternalCameraDeviceSession.h"\n#include "host_camera.h"\n#include <cutils/properties.h>\n'),
 ('''    struct v4l2_capability capability;
     int ret = ioctl(mV4l2Fd.get(), VIDIOC_QUERYCAP, &capability);
     std::string make, model;
@@ -41,9 +41,13 @@ text = edit(text, path.name, [
             mExifModel = card;
         }
     }
-''', '''    // Pocket: frames come from the host camera; the stream opens when one is configured.
-    mExifMake = "Pocket";
-    mExifModel = "Host camera " + mCameraId;
+''', '''    // Pocket: use guest device make/model for JPEG EXIF instead of webcam placeholders.
+    char exifMake[PROPERTY_VALUE_MAX] = {};
+    char exifModel[PROPERTY_VALUE_MAX] = {};
+    property_get("ro.product.manufacturer", exifMake, "Android");
+    property_get("ro.product.model", exifModel, "Camera");
+    mExifMake = exifMake[0] ? exifMake : "Android";
+    mExifModel = exifModel[0] ? exifModel : "Camera";
 '''),
 ('''bool ExternalCameraDeviceSession::initialize() {
     if (mV4l2Fd.get() < 0) {

@@ -72,9 +72,70 @@ ExternalCameraDevice::ExternalCameraDevice(
 '''),
 ('ret = initCameraControlsCharsKeys(fd.get(), &mCameraCharacteristics);','ret = initCameraControlsCharsKeys(fd, &mCameraCharacteristics);'),
 ('ret = initOutputCharsKeys(fd.get(), &mCameraCharacteristics);','ret = initOutputCharsKeys(fd, &mCameraCharacteristics);'),
+('''    const uint8_t hardware_level = ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL;
+    UPDATE(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hardware_level, 1);''',
+ '''    // Pocket: report LIMITED for real internal host cameras (LIMITED/FULL/LEVEL_3)
+    // and preserve LEGACY/EXTERNAL as reported by the host.
+    const uint8_t hardware_level =
+        (mHost.hardwareLevel == ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY ||
+         mHost.hardwareLevel == ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL)
+            ? static_cast<uint8_t>(mHost.hardwareLevel)
+            : static_cast<uint8_t>(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED);
+    UPDATE(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &hardware_level, 1);'''),
+('''    const uint8_t flashInfo = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+    UPDATE(ANDROID_FLASH_INFO_AVAILABLE, &flashInfo, 1);''',
+ '''    const uint8_t flashInfo = mHost.flashAvailable
+            ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
+            : ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+    UPDATE(ANDROID_FLASH_INFO_AVAILABLE, &flashInfo, 1);'''),
+('''    const uint8_t focusDistanceCalibration =
+            ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+    UPDATE(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focusDistanceCalibration, 1);''',
+ '''    const uint8_t focusDistanceCalibration =
+        (mHost.focusDistanceCalibration >= ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED &&
+         mHost.focusDistanceCalibration <= ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED)
+            ? static_cast<uint8_t>(mHost.focusDistanceCalibration)
+            : static_cast<uint8_t>(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED);
+    UPDATE(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focusDistanceCalibration, 1);'''),
 ('    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;\n',
  '    // Pocket: the host camera\'s facing and orientation; the guest shares the host\'s display.\n    const uint8_t facing = static_cast<uint8_t>(mHost.facing);\n'),
+('''    const uint8_t timestampSource = ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN;
+    UPDATE(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &timestampSource, 1);''',
+ '''    const uint8_t timestampSource =
+        (mHost.timestampSource == ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+            ? ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+            : ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN;
+    UPDATE(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &timestampSource, 1);'''),
 ('    const int32_t orientation = mCfg.orientation;\n','    const int32_t orientation = mHost.orientation;\n'),
+('''    UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+           AVAILABLE_CHARACTERISTICS_KEYS_3_4.data(),
+           AVAILABLE_CHARACTERISTICS_KEYS_3_4.size());''',
+ '''    std::vector<int32_t> charKeys = AVAILABLE_CHARACTERISTICS_KEYS_3_4;
+    if (mHost.hasPhysicalSize) {
+        const float physicalSize[] = {mHost.physicalWidth, mHost.physicalHeight};
+        UPDATE(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physicalSize, ARRAY_SIZE(physicalSize));
+        charKeys.push_back(ANDROID_SENSOR_INFO_PHYSICAL_SIZE);
+    }
+    if (!mHost.focalLengths.empty()) {
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+               mHost.focalLengths.data(), mHost.focalLengths.size());
+        charKeys.push_back(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+    }
+    if (!mHost.apertures.empty()) {
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_APERTURES,
+               mHost.apertures.data(), mHost.apertures.size());
+        charKeys.push_back(ANDROID_LENS_INFO_AVAILABLE_APERTURES);
+    }
+    if (mHost.hasMinFocusDistance) {
+        UPDATE(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &mHost.minFocusDistance, 1);
+        charKeys.push_back(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+    }
+    if (mHost.hasHyperfocalDistance) {
+        UPDATE(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &mHost.hyperfocalDistance, 1);
+        charKeys.push_back(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE);
+    }
+    UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
+           charKeys.data(), charKeys.size());'''),
 ('''    int fd, ::android::hardware::camera::common::V1_0::helper::CameraMetadata* metadata) {
     initSupportedFormatsLocked(fd);''','''    int, ::android::hardware::camera::common::V1_0::helper::CameraMetadata* metadata) {
     initSupportedFormatsLocked();'''),

@@ -84,14 +84,43 @@ std::vector<HostCamera> hostCameras(int* status) {
         int facing, orientation;
         unsigned width, height;
         long long duration;
-        int low, high;
+        int low, high, ival;
+        float fval1, fval2;
         if (sscanf(line.c_str(), "camera %32s %d %d", id, &facing, &orientation) == 3) {
-            cameras.push_back({id, facing, orientation, {}, {}});
+            HostCamera cam;
+            cam.id = id;
+            cam.facing = facing;
+            cam.orientation = orientation;
+            cameras.push_back(std::move(cam));
         } else if (!cameras.empty() &&
                    sscanf(line.c_str(), "size %u %u %lld", &width, &height, &duration) == 3) {
             cameras.back().sizes.push_back({width, height, duration});
         } else if (!cameras.empty() && sscanf(line.c_str(), "fps %d %d", &low, &high) == 2) {
             cameras.back().fpsRanges.emplace_back(low, high);
+        } else if (!cameras.empty() && sscanf(line.c_str(), "hw_level %d", &ival) == 1) {
+            cameras.back().hardwareLevel = ival;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "timestamp_source %d", &ival) == 1) {
+            cameras.back().timestampSource = ival;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "focus_cal %d", &ival) == 1) {
+            cameras.back().focusDistanceCalibration = ival;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "flash %d", &ival) == 1) {
+            cameras.back().flashAvailable = (ival != 0);
+        } else if (!cameras.empty() &&
+                   sscanf(line.c_str(), "physical_size %f %f", &fval1, &fval2) == 2 &&
+                   fval1 > 0.0f && fval2 > 0.0f) {
+            cameras.back().hasPhysicalSize = true;
+            cameras.back().physicalWidth = fval1;
+            cameras.back().physicalHeight = fval2;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "focal_length %f", &fval1) == 1 && fval1 > 0.0f) {
+            cameras.back().focalLengths.push_back(fval1);
+        } else if (!cameras.empty() && sscanf(line.c_str(), "aperture %f", &fval1) == 1 && fval1 > 0.0f) {
+            cameras.back().apertures.push_back(fval1);
+        } else if (!cameras.empty() && sscanf(line.c_str(), "min_focus_distance %f", &fval1) == 1 && fval1 >= 0.0f) {
+            cameras.back().hasMinFocusDistance = true;
+            cameras.back().minFocusDistance = fval1;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "hyperfocal_distance %f", &fval1) == 1 && fval1 >= 0.0f) {
+            cameras.back().hasHyperfocalDistance = true;
+            cameras.back().hyperfocalDistance = fval1;
         }
     }
     return cameras;

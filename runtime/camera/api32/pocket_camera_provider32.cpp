@@ -30,8 +30,9 @@ public:
             std::string name = "device@3.4/legacy/" + host.id;
             sp<ExternalCameraDevice> device = new ExternalCameraDevice(name, mCfg, host);
             bool usable = !device->isInitFailed();
-            fprintf(stderr, "POCKET_CAMERA_DEVICE name=%s facing=%d orientation=%d sizes=%zu usable=%d\n",
-                    name.c_str(), host.facing, host.orientation, host.sizes.size(), usable);
+            fprintf(stderr, "POCKET_CAMERA_DEVICE name=%s facing=%d orientation=%d hw=%d ts=%d focus_cal=%d sizes=%zu usable=%d\n",
+                    name.c_str(), host.facing, host.orientation, host.hardwareLevel,
+                    host.timestampSource, host.focusDistanceCalibration, host.sizes.size(), usable);
             if (usable) mDevices[name] = device;
         }
         fprintf(stderr, "POCKET_CAMERA_PROVIDER host_status=%d cameras=%zu\n", status, mDevices.size());

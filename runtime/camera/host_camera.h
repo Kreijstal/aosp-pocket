@@ -20,6 +20,19 @@ struct HostCamera {
     int orientation; // android.sensor.orientation in degrees
     std::vector<HostCameraSize> sizes;
     std::vector<std::pair<int, int>> fpsRanges; // AE target fps ranges
+    int hardwareLevel = 4;            // android.info.supportedHardwareLevel (default EXTERNAL)
+    int timestampSource = 0;          // android.sensor.info.timestampSource (default UNKNOWN)
+    int focusDistanceCalibration = 0; // android.lens.info.focusDistanceCalibration (default UNCALIBRATED)
+    bool flashAvailable = false;      // android.flash.info.available
+    bool hasPhysicalSize = false;
+    float physicalWidth = 0.0f;       // mm
+    float physicalHeight = 0.0f;      // mm
+    std::vector<float> focalLengths;  // mm
+    std::vector<float> apertures;     // f-number
+    bool hasMinFocusDistance = false;
+    float minFocusDistance = 0.0f;
+    bool hasHyperfocalDistance = false;
+    float hyperfocalDistance = 0.0f;
 };
 
 // Host cameras with YUV output. *status is 0, a host status (403 without camera permission)

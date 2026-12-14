@@ -107,8 +107,14 @@ sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t
         ALOGE("%s: host frame read failed: %d", __FUNCTION__, readRet);
         return ret;
     }
-    // The host's sensor clock may be BOOTTIME; the guest declares an unknown (monotonic) source.
-    *shutterTs = systemTime(SYSTEM_TIME_MONOTONIC);
+    // Pocket: forward the host's real sensor timestamp (BOOTTIME when timestampSource == REALTIME).
+    if (hostTimestamp > 0) {
+        *shutterTs = static_cast<nsecs_t>(hostTimestamp);
+    } else {
+        camera_metadata_ro_entry tsEntry = mCameraCharacteristics.find(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE);
+        bool realtime = tsEntry.count > 0 && tsEntry.data.u8[0] == ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+        *shutterTs = systemTime(realtime ? SYSTEM_TIME_BOOTTIME : SYSTEM_TIME_MONOTONIC);
+    }
 
     {
         std::lock_guard<std::mutex> lk(mV4l2BufferLock);
