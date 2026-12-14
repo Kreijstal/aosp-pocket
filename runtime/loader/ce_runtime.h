@@ -226,13 +226,16 @@ static int ce_fd_dispatch(long nr,__u64* r) {
     if(nr==__NR_mmap && (r[3]&MAP_ANONYMOUS))return 0;
     switch(nr) {
     case __NR_fstat:case __NR_ftruncate:case __NR_fchmod:case __NR_fchown:case __NR_getdents64:case __NR_getcwd:case __NR_fchdir:
-    case __NR_fsync:case __NR_fdatasync:case __NR_fcntl:case __NR_close:case __NR_dup:case __NR_dup3:case __NR_mmap:
+    case __NR_fsync:case __NR_fdatasync:case __NR_fcntl:case __NR_flock:case __NR_close:case __NR_dup:case __NR_dup3:case __NR_mmap:
     case __NR_fstatfs:case __NR_fgetxattr:case __NR_fsetxattr:case __NR_flistxattr:case __NR_fremovexattr:break;
     default:return 0;
     }
     int fd=nr==__NR_getcwd?-1:(int)r[nr==__NR_mmap?4:0];
     if(nr==__NR_close) {
         if(!__atomic_load_n(&ce_lock_any,__ATOMIC_ACQUIRE))return 0;
+        struct stat st;
+        if(fd<0 || !ce_fuse_device || raw(__NR_fstat,fd,(long)&st,0,0,0,0)<0 || st.st_dev!=ce_fuse_device)return 0;
+    } else if(nr==__NR_flock) {
         struct stat st;
         if(fd<0 || !ce_fuse_device || raw(__NR_fstat,fd,(long)&st,0,0,0,0)<0 || st.st_dev!=ce_fuse_device)return 0;
     } else if(nr!=__NR_getcwd) {
@@ -300,6 +303,11 @@ static int ce_fd_dispatch(long nr,__u64* r) {
         rc=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
         if(rc>=0 && command==F_SETFD && lock>=0)raw(__NR_fcntl,lock,F_SETFD,r[2],0,0,0);
         if(rc>=0 && (command==F_DUPFD || command==F_DUPFD_CLOEXEC)){if(pathOnly)goto done;goto duplicated;}goto done;
+    }
+    if(nr==__NR_flock) {
+        int lock=ce_find_lock(fd,scratch);
+        if(lock<0){__u64 args[6]={0};rc=ce_fd_request(__NR_fcntl,fd,args,reply,p);if(rc<0)goto done;if(reply->count!=1){rc=-EIO;goto done;}lock=reply->fd[0];ce_attach_lock(fd,lock,raw(__NR_fcntl,fd,F_GETFD,0,0,0,0)&FD_CLOEXEC?O_CLOEXEC:0);}
+        rc=raw(__NR_flock,lock,r[1],0,0,0,0);goto done;
     }
     if(nr==__NR_close) {
         int lock=ce_find_lock(fd,scratch);rc=raw(nr,fd,0,0,0,0,0);

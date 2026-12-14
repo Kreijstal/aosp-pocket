@@ -7,8 +7,10 @@
 // init uses for service "group" lines. Kernel groups are not changed; the
 // outer app UID remains the host security boundary.
 #include <errno.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -45,4 +47,30 @@ EXPORT int listen(int fd, int backlog) {
     long rc = syscall(__NR_listen, fd, backlog);
     if (rc == 0) errno = 0;
     return (int)rc;
+}
+
+// When ro.debuggable=0, stock adbd calls minijail_use_caps(CAP_SETUID|CAP_SETGID),
+// which invokes prctl(PR_SET_SECUREBITS / PR_CAPBSET_DROP / PR_CAP_AMBIENT) and
+// capset(). Under a rootless host app UID the kernel already holds no
+// capabilities, so those calls fail with EPERM (or app seccomp) and abort adbd
+// in a 5-second crash loop.
+EXPORT int prctl(int option, ...) {
+    va_list ap;
+    va_start(ap, option);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    if (option == PR_SET_SECUREBITS || option == PR_CAPBSET_DROP ||
+        (option == PR_CAP_AMBIENT && a2 != PR_CAP_AMBIENT_IS_SET)) {
+        return 0;
+    }
+    return (int)syscall(__NR_prctl, option, a2, a3, a4, a5);
+}
+
+EXPORT int capset(void* hdrp, const void* datap) {
+    (void)hdrp;
+    (void)datap;
+    return 0;
 }

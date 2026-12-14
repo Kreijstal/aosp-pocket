@@ -463,7 +463,7 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
     if(binder_dispatch(nr,r))return;
     if(external_statfs_dispatch(nr,r))return;
     if(nr==__NR_getdents64 && denylist_view){r[0]=denylist_getdents((int)r[0],r[1],r[2]);return;}
-    if(nr==__NR_fchdir || nr==__NR_ioctl || nr==__NR_close || nr==__NR_dup || nr==__NR_dup3 || nr==__NR_fcntl ||
+    if(nr==__NR_fchdir || nr==__NR_ioctl || nr==__NR_close || nr==__NR_dup || nr==__NR_dup3 || nr==__NR_fcntl || nr==__NR_flock ||
        nr==__NR_getdents64 || nr==__NR_fchmod || nr==__NR_fsync || nr==__NR_fdatasync || nr==__NR_fstatfs ||
        nr==__NR_fgetxattr || nr==__NR_fsetxattr || nr==__NR_flistxattr || nr==__NR_fremovexattr){
         r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);return;
@@ -846,7 +846,7 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JEQ|BPF_K,AF_INET6,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
-    const unsigned numbers[]={__NR_close,__NR_dup,__NR_dup3,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
+    const unsigned numbers[]={__NR_close,__NR_dup,__NR_dup3,__NR_flock,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
         __NR_getdents64,__NR_fchmod,__NR_fsync,__NR_fdatasync,
         __NR_fstatfs,__NR_fgetxattr,__NR_fsetxattr,__NR_flistxattr,__NR_fremovexattr,
         __NR_sendto,__NR_sendmsg,__NR_sendmmsg,__NR_ftruncate,__NR_sendfile,__NR_splice,__NR_copy_file_range,
