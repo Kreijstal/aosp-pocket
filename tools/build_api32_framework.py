@@ -58,11 +58,11 @@ def build_hardware(ndk):
     includes = [generated, ROOT / 'runtime/api28', ROOT / 'runtime/direct', CACHE / 'libbase/include',
                 CACHE / 'system-logging/liblog/include', CACHE / 'libhwbinder/include',
                 CACHE / 'libhidl/base/include', CACHE / 'libhidl/transport/include', CACHE / 'libfmq/include', CACHE / 'libfmq/base', config,
-                CACHE / 'frameworks-native/libs/binder/include', suspend_default]
+                CACHE / 'frameworks-native/libs/binder/include', CACHE / 'frameworks-native/libs/binder/ndk/include_cpp', suspend_default]
     includes += [CACHE / 'system-core' / part / 'include' for part in ['libutils', 'libcutils', 'libsystem']]
     llvm = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
     common = [llvm / 'aarch64-linux-android32-clang++', '-DPOCKET_GUEST_API=32',
-              '-D_LIBCPP_SUPPORT_XLOCALE_POSIX_L_FALLBACK_H', '-nostdinc++', '-isystem', CACHE / 'libcxx/include',
+              '-D_LIBCPP_SUPPORT_XLOCALE_POSIX_L_FALLBACK_H', '-DPAGE_SIZE=((size_t)getpagesize())', '-nostdinc++', '-isystem', CACHE / 'libcxx/include',
               '-std=c++17', '-O2', '-fno-rtti', '-fno-exceptions', '-nostdlib++', '-Wall', '-Wextra', '-Werror',
               '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-missing-field-initializers',
               '-Wno-inconsistent-missing-override']

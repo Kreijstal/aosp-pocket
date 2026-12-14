@@ -26,13 +26,14 @@ final class HostBroker implements AutoCloseable {
     private final File endpoint;
     private final File root;
     private final boolean api32Dns;
+    private final HostSensors hostSensors;
     private final LocalSocket bound=new LocalSocket();
     private final LocalServerSocket server;
     private final ThreadPoolExecutor workers=new ThreadPoolExecutor(4,4,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(8));
     private final Set<LocalSocket> clients=ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
     HostBroker(Context owner,File root) throws IOException {
-        context=owner.getApplicationContext();this.root=root;api32Dns=HostDns.api32(root);endpoint=new File(root,"dev/socket/pocket_host");
+        context=owner.getApplicationContext();this.root=root;api32Dns=HostDns.api32(root);hostSensors=new HostSensors(context);endpoint=new File(root,"dev/socket/pocket_host");
         if(endpoint.exists() && !endpoint.delete())throw new IOException("Cannot reset host broker endpoint");
         bound.bind(new LocalSocketAddress(endpoint.getPath(),LocalSocketAddress.Namespace.FILESYSTEM));
         server=new LocalServerSocket(bound.getFileDescriptor());
@@ -61,7 +62,7 @@ final class HostBroker implements AutoCloseable {
             .put("reason","Carrier/privileged IMS APIs are not available to an ordinary host app"));
         result.put("standard_guest_apis",new JSONObject().put("battery","relayed")
             .put("dns","host resolver via guest dnsproxyd").put("camera","Camera2 video and photos (requires host Camera permission)")
-            .put("audio","Playback and microphone (requires host Microphone permission for input)").put("sensors","HAL adapter pending")
+            .put("audio","Playback and microphone (requires host Microphone permission for input)").put("sensors","Host SensorManager passthrough")
             .put("contacts","explicit import").put("phone","radio adapter pending"));
         return result;
     }
@@ -83,12 +84,23 @@ final class HostBroker implements AutoCloseable {
         }
     }
     private void serve(LocalSocket client) {
-        try(LocalSocket peer=client) {
+        boolean handoff=false;
+        try {
+            LocalSocket peer=client;
             peer.setSoTimeout(15000);
             DataInputStream in=new DataInputStream(peer.getInputStream());
             DataOutputStream out=new DataOutputStream(peer.getOutputStream());
             if(in.readInt()!=HostWire.MAGIC)throw new IOException("Unsupported host bridge protocol");
             int op=in.readInt();byte[] request=HostWire.read(in,op==HostWire.PLAYBACK?HostWire.MAX:16384);
+            if(op==HostWire.SENSORS_STREAM && !closed) {
+                out.writeInt(0);HostWire.write(out,new byte[0]);out.flush();
+                handoff=true;
+                hostSensors.startStream(peer,in,out,()->{
+                    clients.remove(peer);
+                    try{peer.close();}catch(IOException ignored){}
+                });
+                return;
+            }
             if(op==HostWire.AUDIO_OUT && !closed) {
                 try {HostMedia.stream(peer,new JSONObject(new String(request,StandardCharsets.UTF_8)),in,out);return;}
                 catch(IOException ended){if(ended instanceof java.net.SocketTimeoutException || closed)return;throw ended;}
@@ -119,7 +131,12 @@ final class HostBroker implements AutoCloseable {
             catch(Exception error){status=503;response=("Host operation unavailable: "+error.getClass().getSimpleName()).getBytes(StandardCharsets.UTF_8);}
             out.writeInt(status);HostWire.write(out,response);out.flush();
         } catch(IOException ignored) { /* A stopped guest or cancelled operation may close its socket. */ }
-        finally {clients.remove(client);}
+        finally {
+            if(!handoff) {
+                clients.remove(client);
+                try{client.close();}catch(IOException ignored){}
+            }
+        }
     }
     private static byte[] json(JSONObject value) {return value.toString().getBytes(StandardCharsets.UTF_8);}
     private byte[] handle(int op,byte[] request) throws Exception {
@@ -135,6 +152,7 @@ final class HostBroker implements AutoCloseable {
             return HostDns.servers(context);
         }
         if(op==HostWire.PLAYBACK)return json(HostMedia.play(context,request));
+        if(op==HostWire.SENSORS_LIST)return hostSensors.listBytes();
         JSONObject args=request.length==0?new JSONObject():new JSONObject(new String(request,StandardCharsets.UTF_8));
         switch(op) {
         case HostWire.CONTACTS:require(Manifest.permission.READ_CONTACTS);return json(contacts());

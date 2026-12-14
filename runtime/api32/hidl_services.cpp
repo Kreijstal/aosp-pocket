@@ -37,6 +37,14 @@ sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(
         if(!create)fprintf(stderr,"API32_CAMERA_PROVIDER_UNAVAILABLE error=%s\n",library?"symbol":dlerror());
         return create?create(instance.c_str()):nullptr;
     }
+    // Host sensors: in-process ISensors@1.0 provider forwarding host SensorManager.
+    if(instance=="default" && descriptor=="android.hardware.sensors@1.0::ISensors") {
+        static void* library=dlopen("/system/lib64/libpocket_sensors_api32.so",RTLD_NOW|RTLD_LOCAL);
+        using Factory=hidl::base::V1_0::IBase*(*)(const char*);
+        static auto create=library?reinterpret_cast<Factory>(dlsym(library,"pocketCreateSensorsService32")):nullptr;
+        if(!create)fprintf(stderr,"API32_SENSORS_PROVIDER_UNAVAILABLE error=%s\n",library?"symbol":dlerror());
+        return create?create(descriptor.c_str()):nullptr;
+    }
     if(instance=="default" &&
        (descriptor=="android.hardware.graphics.mapper@2.0::IMapper" ||
         descriptor=="android.hardware.graphics.allocator@2.0::IAllocator" ||
