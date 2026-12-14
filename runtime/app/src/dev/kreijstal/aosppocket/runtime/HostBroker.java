@@ -40,7 +40,10 @@ final class HostBroker implements AutoCloseable {
     }
     static boolean permitted(Context c,String permission) {return c.checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED;}
     private void require(String permission) {
-        if(!permitted(context,permission))throw new SecurityException("Host permission required: "+permission);
+        if(permitted(context,permission))return;
+        if(Manifest.permission.CAMERA.equals(permission) || Manifest.permission.RECORD_AUDIO.equals(permission))
+            HostMedia.missingPermission(permission);
+        throw new SecurityException("Host permission required: "+permission);
     }
     static JSONObject info(Context c) throws Exception {
         JSONObject result=new JSONObject().put("protocol",1).put("host_sdk",Build.VERSION.SDK_INT);
@@ -57,8 +60,8 @@ final class HostBroker implements AutoCloseable {
             .put("calls","host dialer delegation").put("sms","host composer delegation")
             .put("reason","Carrier/privileged IMS APIs are not available to an ordinary host app"));
         result.put("standard_guest_apis",new JSONObject().put("battery","relayed")
-            .put("dns","host resolver via guest dnsproxyd").put("camera","HAL adapter pending")
-            .put("audio","output via guest audio HAL; input pending").put("sensors","HAL adapter pending")
+            .put("dns","host resolver via guest dnsproxyd").put("camera","Camera2 video and photos (requires host Camera permission)")
+            .put("audio","Playback and microphone (requires host Microphone permission for input)").put("sensors","HAL adapter pending")
             .put("contacts","explicit import").put("phone","radio adapter pending"));
         return result;
     }

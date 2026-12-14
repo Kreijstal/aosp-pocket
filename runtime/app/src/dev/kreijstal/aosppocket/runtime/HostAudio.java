@@ -59,6 +59,7 @@ public final class HostAudio implements AutoCloseable {
                 if(context==null || context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                         !=android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     microphoneDenied.incrementAndGet();
+                    if(context!=null)HostMedia.missingPermission(android.Manifest.permission.RECORD_AUDIO);
                     out.writeInt(403);HostWire.write(out,"Host permission required: android.permission.RECORD_AUDIO".getBytes(StandardCharsets.UTF_8));
                     out.flush();return;
                 }

@@ -98,6 +98,20 @@ public final class CeExternalMediaViewTest {
             fs.create(root+"new",CeNamespace.REG|0600,APP,APP,NONE,null);
             fs.rename(root+"new",root+"old",false,APP,APP,NONE);
             check(fs.descriptorPath(old.id).equals(root+"old (deleted)"));
+            String base="/storage/emulated/0/Android";
+            fs.create(base,CeNamespace.DIR|02771,0,0,NONE,null);
+            fs.create(base+"/data",CeNamespace.DIR|02771,0,0,NONE,null);
+            CeNamespace.Node app=fs.create(base+"/data/app",CeNamespace.DIR|02770,0,0,NONE,null);
+            app.uid=APP;app.gid=1078;
+            denied(13,()->fs.resolve(base+"/data/app",APP,APP,NONE,true));
+            fs.enablePlainMedia();
+            fs.create(base+"/data/app/files",CeNamespace.DIR|0700,APP,APP,NONE,null);
+            check(fs.resolve(base+"/data/app/files",APP,APP,NONE,true).uid==APP);
+            denied(13,()->fs.resolve(base+"/data/app/files",APP+1,APP+1,NONE,true));
+            denied(13,()->fs.resolve(base+"/../Pictures",APP,APP,NONE,true));
+            denied(13,()->fs.create("/sdcard/other",CeNamespace.REG|0600,APP,APP,NONE,null));
+            denied(13,()->CeNamespace.access(media,APP,APP,NONE,4));
+            check(media.mode==(CeNamespace.DIR|02770));
             fs.sync();
         }finally{Arrays.fill(secret,(byte)0);}
         try(java.util.stream.Stream<Path> files=Files.walk(temporary)) {

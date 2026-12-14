@@ -22,6 +22,13 @@ import dev.kreijstal.aosppocket.bridge.HostWire;
 final class HostMedia {
     private static final Semaphore cameraUse=new Semaphore(1),microphoneUse=new Semaphore(1),speakerUse=new Semaphore(1),guestOutput=new Semaphore(1);
     private HostMedia() { }
+    // Only the resumed guest window may ask for host access. Never block a
+    // HAL worker waiting for the user, especially during audio retries.
+    static volatile java.util.function.Consumer<String> permissionNeeded;
+    static void missingPermission(String permission) {
+        java.util.function.Consumer<String> listener=permissionNeeded;
+        if(listener!=null)listener.accept(permission);
+    }
     static JSONObject cameras(Context context) throws Exception {
         CameraManager manager=(CameraManager)context.getSystemService(Context.CAMERA_SERVICE);
         JSONArray devices=new JSONArray();

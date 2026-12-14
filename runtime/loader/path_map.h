@@ -19,7 +19,10 @@ static long map_path_policy(const char* path,char out[PATH_LIMIT],unsigned paren
     // MediaProvider's explicit PASS_THROUGH view reaches the backing media
     // tree. Its /mnt/user/<user>/emulated paths remain forced FUSE requests;
     // mapping those to the backing tree would bypass redaction/access checks.
-    if(external_storage_mode==3 && prefix(path,"/storage/emulated",17)) {
+    // The plain volume uses a host symlink at the mount point. Resolve it
+    // here so guest lstat/realpath see a directory and StorageManager keeps
+    // the public path when validating an app's external files directory.
+    if((plain_media_enabled || external_storage_mode==3) && prefix(path,"/storage/emulated",17)) {
         const char* backing=data_alias?"/system-data/media":"/data/media";
         size_t base=length(backing,32);
         if(root_size+base+n-17>=PATH_LIMIT)return -ENAMETOOLONG;

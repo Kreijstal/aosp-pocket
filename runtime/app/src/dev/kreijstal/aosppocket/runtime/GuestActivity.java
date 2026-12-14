@@ -103,14 +103,21 @@ public final class GuestActivity extends RuntimeActivity {
     private void showControls() {
         if (menu!=null || isInPictureInPictureMode()) return;
         menu=new PopupMenu(this,handle);
-        for (String title:new String[]{"Back","Home","Recents","Manager","Float","Close window"}) menu.getMenu().add(title);
         boolean navigation=runtime!=null && runtime.directBackend() && runtime.booted();
-        for (int i=0;i<3;i++) menu.getMenu().getItem(i).setEnabled(navigation);
-        menu.getMenu().getItem(4).setEnabled(canFloat());
+        menu.getMenu().add("Back").setEnabled(navigation);
+        menu.getMenu().add("Home").setEnabled(navigation);
+        menu.getMenu().add("Recents").setEnabled(navigation);
+        menu.getMenu().add("Camera & microphone");
+        menu.getMenu().add("Manager");
+        menu.getMenu().add("Float").setEnabled(canFloat());
+        menu.getMenu().add("Close window");
         menu.setOnMenuItemClickListener(item->{
             String title=item.getTitle().toString();
             if (title.equals("Manager")) returnToManager();
-            else if (title.equals("Float")) enterFloating();
+            else if (title.equals("Camera & microphone")) {
+                leaving=true;
+                startActivity(new Intent(this, PeripheralsActivity.class));
+            } else if (title.equals("Float")) enterFloating();
             else if (title.equals("Close window")) { leaving=true; reveal(false,()->finishAndRemoveTask()); }
             else if (runtime!=null) runtime.key(title.equals("Back") ? KeyEvent.KEYCODE_BACK : title.equals("Home") ? KeyEvent.KEYCODE_HOME : KeyEvent.KEYCODE_APP_SWITCH);
             return true;
@@ -139,7 +146,35 @@ public final class GuestActivity extends RuntimeActivity {
         }
     }
     @Override protected void onStart() { autoStart=true; super.onStart(); }
-    @Override protected void onResume() { super.onResume(); leaving=false; }
+    private static final int MEDIA_ACCESS=42;
+    private final java.util.Set<String> prompted=new java.util.HashSet<>();
+    private boolean requestingMedia;
+    private final java.util.function.Consumer<String> mediaRequest=this::requestMediaAccess;
+    private void requestMediaAccess(String permission) {
+        runOnUiThread(()->{
+            if(HostMedia.permissionNeeded!=mediaRequest || requestingMedia || isFinishing()
+                    || isInPictureInPictureMode() || HostBroker.permitted(this,permission)
+                    || !prompted.add(permission))return;
+            requestingMedia=true;
+            requestPermissions(new String[]{permission},MEDIA_ACCESS);
+        });
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants) {
+        super.onRequestPermissionsResult(code,permissions,grants);
+        if(code!=MEDIA_ACCESS)return;
+        requestingMedia=false;
+        boolean allowed=grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED;
+        Toast.makeText(this,allowed ? "Access granted. Retry capture in the guest app."
+                : "To allow access later, open Camera & microphone in the Pocket menu.",Toast.LENGTH_LONG).show();
+    }
+    @Override protected void onResume() {
+        super.onResume(); leaving=false;
+        HostMedia.permissionNeeded=mediaRequest;
+    }
+    @Override protected void onPause() {
+        if(HostMedia.permissionNeeded==mediaRequest)HostMedia.permissionNeeded=null;
+        super.onPause();
+    }
     @Override protected void onStop() { dismissControls(); cancelReveal(); super.onStop(); }
     @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus); if (focus) immersive(); }
     @Override public void onGuestChanged() {

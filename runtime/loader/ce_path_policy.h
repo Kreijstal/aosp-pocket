@@ -56,13 +56,13 @@ static long ce_media_visible(char* value,unsigned* size,size_t capacity) {
     memcpy(value,"/storage/emulated",17);value[total]=0;*size=(unsigned)total+terminated;return 0;
 }
 static long ce_external_visible(char* value,unsigned* size,size_t capacity) {
-    if(!external_namespace_enabled || external_storage_mode!=3)return 0;
+    if(!plain_media_enabled && (!external_namespace_enabled || external_storage_mode!=3))return 0;
     return ce_media_visible(value,size,capacity);
 }
 static long ce_external_cwd(char* value,unsigned* size,size_t capacity) {
     // Kernel cwd can be a CE directory anchor received from the provider.
     // Match the ordinary loader's selected-mount view, preserving the NUL
     // counted by getcwd while readlink continues to exclude its terminator.
-    if(!external_namespace_enabled)return 0;
+    if(!plain_media_enabled && !external_namespace_enabled)return 0;
     return ce_media_visible(value,size,capacity);
 }

@@ -6,6 +6,7 @@
 #include <string.h>
 #define PATH_LIMIT 4096
 static struct {char root[1024];} pocket_loader_config={"/owned/root"};
+static int plain_media_enabled;
 static size_t root_size=11;
 static unsigned guest_uid[3],external_storage_mode;
 static int ce_vendor_enabled=1,external_namespace_enabled;
@@ -59,5 +60,12 @@ int main(void) {
     assert(!strcmp(path,"/storage/emulated/0/a") && n==strlen(path)+1);checks++;
     memset(path,'a',sizeof(path));memcpy(path,"/data/media/",12);n=PATH_LIMIT;
     assert(ce_external_cwd(path,&n,sizeof(path))==-ENAMETOOLONG && n==PATH_LIMIT);checks++;
+    external_namespace_enabled=0;external_storage_mode=0;plain_media_enabled=1;
+    assert(ce_candidate("/storage/emulated/0/Android/data/example/files"));
+    strcpy(path,"/data/media/0/files");n=strlen(path);
+    assert(!ce_external_visible(path,&n,sizeof(path)) && !strcmp(path,"/storage/emulated/0/files"));
+    strcpy(path,"/system-data/media/0");n=strlen(path)+1;
+    assert(!ce_external_cwd(path,&n,sizeof(path)) && !strcmp(path,"/storage/emulated/0") && n==strlen(path)+1);
+    checks+=3;
     printf("CE_EXTERNAL_ROUTE_PASS checks=%u outer_provider_before_ce=1 privileged_lower_preserved=1 passthrough_backing_encrypted=1 provider_canonical_public=1 disabled_profile_unchanged=1 bounds=1\n",checks);
 }

@@ -39,6 +39,7 @@ static unsigned host_uid;
 static dev_t proc_dev;
 static int external_files_enabled;
 static int external_namespace_enabled;
+static int plain_media_enabled;
 static int guest_identity,data_alias,module_view,denylist_view,readonly_view;
 static int network_identity_enabled;
 // Android12L IVold REMOUNT_MODE_*; selected by zygote before dropping UID0.

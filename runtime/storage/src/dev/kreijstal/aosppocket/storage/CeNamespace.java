@@ -62,6 +62,9 @@ public final class CeNamespace {
         }
     }
     public ExternalMediaView externalMediaView(){return new ExternalMediaView();}
+    private boolean plainMedia;
+    /** Set before publishing the unlocked namespace for a non-AppFuse volume. */
+    public synchronized void enablePlainMedia() {plainMedia=true;}
     public boolean autoCommit=true;
     public CeNamespace(EncryptedStore store,boolean create)throws IOException,GeneralSecurityException {
         this(store,create,false);
@@ -160,7 +163,14 @@ public final class CeNamespace {
         Node current=node(root);String tail=path.substring(roots[root-3].length());String[] parts=tail.split("/",-1);
         for(int i=0;i<parts.length;i++) {
             String part=parts[i];if(part.isEmpty())continue;
-            if(!current.directory())throw new FsException(20);access(current,uid,gid,groups,1);
+            if(!current.directory())throw new FsException(20);
+            // The lower media root is 02770. For app-specific directories
+            // allow only the walk into Android, without granting root listing,
+            // creation or membership in media_rw. The package directory and
+            // every subsequent component still enforce normal permissions.
+            boolean androidEntry=plainMedia && current.id==root && roots[root-3].equals("/data/media/0")
+                    && part.equals("Android") && uid>=10000 && uid<100000;
+            if(!androidEntry)access(current,uid,gid,groups,1);
             if(part.equals("."))continue;
             if(part.equals("..")) {
                 if(current.parent==0) {
@@ -171,6 +181,7 @@ public final class CeNamespace {
                 current=node(current.parent);continue;
             }
             Integer id=current.children.get(part);if(id==null)throw new FsException(2);Node next=node(id);
+            if(androidEntry && !next.directory())throw new FsException(13);
             boolean last=true;for(int j=i+1;j<parts.length;j++)if(!parts[j].isEmpty()){last=false;break;}
             if(next.symlink() && (follow || !last || path.endsWith("/"))) {
                 String target=next.target.startsWith("/")?next.target:path(current.id)+"/"+next.target;

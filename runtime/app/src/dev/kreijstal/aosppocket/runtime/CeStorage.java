@@ -147,6 +147,8 @@ final class CeStorage implements AutoCloseable {
             try{
                 CeNamespace ns=new CeNamespace(store,false);
                 if(!Arrays.equals(ns.roots(),roots))throw new IOException("CE vault layout does not match the guest profile");
+                if(new File(root,".pocket-media-plain").isFile() && !new File(root,".pocket-external-enabled").exists())
+                    ns.enablePlainMedia();
                 ns.autoCommit=false;diskSecret=supplied.clone();namespace=ns;
             }
             catch(Exception error){store.close();throw error;}

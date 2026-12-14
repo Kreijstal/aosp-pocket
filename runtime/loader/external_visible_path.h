@@ -13,5 +13,5 @@ static const char* external_lower_view(char* value,unsigned enabled) {
     memcpy(value+head-17,"/storage/emulated",17);return value+head-17;
 }
 static const char* external_lower_visible_path(char* value) {
-    return external_lower_view(value,external_storage_mode==3);
+    return external_lower_view(value,plain_media_enabled || external_storage_mode==3);
 }

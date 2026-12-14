@@ -18,6 +18,7 @@
 #include "../loader/binder_identity.h"
 #define PATH_LIMIT 4096
 static struct {char root[1024];} pocket_loader_config;
+static int plain_media_enabled;
 static size_t root_size;
 static unsigned external_storage_mode,guest_uid[3];
 static unsigned denylist_view,module_view;
@@ -29,6 +30,8 @@ static int prefix(const char* a,const char* b,size_t n){return !strncmp(a,b,n) &
 static size_t proc_number(char* out,unsigned n){return (size_t)sprintf(out,"%u",n);}
 static void proc_fd_path(int fd,char out[64]){snprintf(out,64,"/proc/self/fd/%d",fd);}
 static long copy_to_user(uintptr_t out,const char* in,size_t size){memcpy((void*)out,in,size);return size;}
+static char* scratch_alloc(size_t size,int* slot){*slot=-1;return malloc(size);}
+static void scratch_free(char* ptr,size_t size,int slot){(void)size;(void)slot;free(ptr);}
 static int denylist_hidden(const char* path){(void)path;return 0;}
 #include "../loader/path_map.h"
 #include "../loader/external_runtime.h"
@@ -40,6 +43,14 @@ int main(void) {
     for(const char** part=(const char*[]){"/system-data","/system-data/media","/system-data/media/0","/system-data/media/0/Android","/system-data/media/0/Android/data","/system-data/media/0/Android/data/peer","/system-data/media/0/Android/data/peer/files","/internal",0};*part;part++){
         path(directory,sizeof(directory),*part);assert(!mkdir(directory,0700));
     }
+    path(target,sizeof(target),"/.pocket-media-plain");
+    int marker=open(target,O_CREAT|O_EXCL|O_WRONLY,0600);assert(marker>=0);close(marker);
+    external_files_start();assert(plain_media_enabled);
+    assert(!map_path("/storage/emulated",mapped));
+    path(directory,sizeof(directory),"/system-data/media");assert(!strcmp(mapped,directory));
+    assert(!map_path("/storage/emulated-other",mapped));
+    path(directory,sizeof(directory),"/storage/emulated-other");assert(!strcmp(mapped,directory));
+    assert(!unlink(target));external_files_start();assert(!plain_media_enabled);
     path(target,sizeof(target),"/system-data/media/0/Android/data/peer/files/canary");
     int fd=open(target,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);assert(fd>=0);assert(!close(fd));
     path(link,sizeof(link),"/internal/peer");

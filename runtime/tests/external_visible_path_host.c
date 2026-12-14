@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 static struct {char root[128];} pocket_loader_config={"/owned/root"};
+static int plain_media_enabled;
 static size_t root_size=11;
 static unsigned external_storage_mode;
 static int data_alias;
@@ -25,5 +26,8 @@ int main(void) {
         assert(!strcmp(external_lower_view(value,1),"/storage/emulated/0/moved"));
     }
     strcpy(value,"/owned/root/data/media-other/0/file");assert(!external_lower_view(value,1));
+    plain_media_enabled=1;external_storage_mode=0;data_alias=1;
+    strcpy(value,"/owned/root/system-data/media/0/Android/data/example/files");
+    assert(!strcmp(external_lower_visible_path(value),"/storage/emulated/0/Android/data/example/files"));
     puts("EXTERNAL_VISIBLE_PATH_PASS passthrough_reverse_prefix=1 both_backing_layouts=1 component_boundary=1 other_views_preserved=1 no_buffer_growth=1");
 }

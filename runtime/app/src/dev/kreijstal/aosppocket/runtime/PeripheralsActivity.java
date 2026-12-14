@@ -9,6 +9,7 @@ import android.widget.*;
 public final class PeripheralsActivity extends RuntimeActivity {
     private TextView summary;
     private Button contacts,network,devices,dialer;
+    private Button camera,microphone;
     private boolean reading;
     private boolean pendingContacts;
     @Override public void onCreate(Bundle state) {
@@ -16,11 +17,11 @@ public final class PeripheralsActivity extends RuntimeActivity {
         ScrollView scroll=new ScrollView(this);LinearLayout layout=new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);layout.setPadding(dp(12),dp(8),dp(12),dp(8));scroll.addView(layout);
         TextView note=new TextView(this);
-        note.setText("The guest can use host data only after Android grants this app access. Camera and microphone open only for a request and close afterwards. Standard guest HAL adapters are still being connected.");
+        note.setText("For photos and live video, allow Camera here and in the guest app. For sound, also allow Microphone in both places. Retry capture after changing access.");
         layout.addView(note);
         status=new TextView(this);layout.addView(status);
-        grant(layout,"Camera",Manifest.permission.CAMERA);
-        grant(layout,"Microphone",Manifest.permission.RECORD_AUDIO);
+        camera=grant(layout,"Camera",Manifest.permission.CAMERA);
+        microphone=grant(layout,"Microphone",Manifest.permission.RECORD_AUDIO);
         grant(layout,"Contacts",Manifest.permission.READ_CONTACTS);
         grant(layout,"Phone state",Manifest.permission.READ_PHONE_STATE);
         grant(layout,"Location",Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION);
@@ -42,9 +43,18 @@ public final class PeripheralsActivity extends RuntimeActivity {
         setContentView(scroll);refreshHost();
         onGuestChanged();
     }
-    private void grant(LinearLayout layout,String name,String... permissions) {
+    private Button grant(LinearLayout layout,String name,String... permissions) {
         Button button=new Button(this);button.setText("Allow "+name);
         button.setOnClickListener(v->requestPermissions(permissions,1));layout.addView(button);
+        return button;
+    }
+    private void updateMediaAccess() {
+        camera.setText(HostBroker.permitted(this,Manifest.permission.CAMERA) ? "Camera allowed" : "Allow Camera");
+        microphone.setText(HostBroker.permitted(this,Manifest.permission.RECORD_AUDIO) ? "Microphone allowed" : "Allow Microphone");
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        updateMediaAccess();
     }
     private void refreshHost() {
         if(reading || summary==null)return;reading=true;
@@ -56,6 +66,20 @@ public final class PeripheralsActivity extends RuntimeActivity {
     }
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants) {
         super.onRequestPermissionsResult(code,permissions,grants);refreshHost();
+        updateMediaAccess();
+        for(int i=0;i<grants.length;i++) {
+            String permission=permissions[i];
+            if(grants[i]!=android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && (Manifest.permission.CAMERA.equals(permission) || Manifest.permission.RECORD_AUDIO.equals(permission))
+                    && !shouldShowRequestPermissionRationale(permission)) {
+                new android.app.AlertDialog.Builder(this).setTitle("Pocket Manager permissions")
+                    .setMessage("Open Android app settings and select Permissions to allow access.")
+                    .setPositiveButton("App settings",(dialog,which)->startActivity(new android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName()))))
+                    .setNegativeButton("Cancel",null).show();
+                break;
+            }
+        }
         if(!HostBroker.permitted(this,Manifest.permission.READ_CONTACTS))pendingContacts=false;
         onGuestChanged();
     }

@@ -7,6 +7,7 @@
 #include <sys/vfs.h>
 static int external_files_enabled;
 static int external_namespace_enabled;
+static int plain_media_enabled;
 static void external_root_path(char* out,const char* tail) {
     memcpy(out,pocket_loader_config.root,root_size);memcpy(out+root_size,tail,length(tail,PATH_LIMIT-root_size)+1);
 }
@@ -15,6 +16,8 @@ static void external_files_start(void) {
     external_files_enabled=raw(__NR_newfstatat,AT_FDCWD,(long)path,(long)&st,AT_SYMLINK_NOFOLLOW,0,0)==0 && S_ISREG(st.st_mode);
     external_root_path(path,"/.pocket-external-namespace-enabled");
     external_namespace_enabled=external_files_enabled && raw(__NR_newfstatat,AT_FDCWD,(long)path,(long)&st,AT_SYMLINK_NOFOLLOW,0,0)==0 && S_ISREG(st.st_mode);
+    external_root_path(path,"/.pocket-media-plain");
+    plain_media_enabled=!external_files_enabled && raw(__NR_newfstatat,AT_FDCWD,(long)path,(long)&st,AT_SYMLINK_NOFOLLOW,0,0)==0 && S_ISREG(st.st_mode);
 }
 static int external_path_alias(const char* path,const char* from,const char* to,char* out) {
     size_t base=length(from,PATH_LIMIT);
