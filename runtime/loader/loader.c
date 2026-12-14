@@ -274,6 +274,22 @@ static long owner_change(struct stat* st,unsigned uid,unsigned gid) {
         (uid!=~0U && uid!=visible.st_uid) || (gid!=~0U && gid!=visible.st_gid)))return -EPERM;
     return owner_write(st,uid==~0U?visible.st_uid:uid,gid==~0U?visible.st_gid:gid);
 }
+// Android's webview_zygote (UID 1053) holds CAP_SETUID/CAP_SETGID to specialize
+// isolated renderer processes (app IDs 99000..99999) with MOUNT_EXTERNAL_NONE.
+// App zygotes (app IDs 10000..19999) similarly specialize isolated children in 90000..98999.
+static int child_zygote_caller(unsigned caller_uid) {
+    if(caller_uid==1053U)return 1;
+    unsigned app=caller_uid%100000U;
+    return app>=10000U && app<=19999U;
+}
+static int isolated_child_allowed(unsigned caller_uid,unsigned target_id) {
+    unsigned app_id=target_id%100000U;
+    if(caller_uid==1053U)return app_id>=99000U && app_id<=99999U;
+    unsigned caller_app=caller_uid%100000U;
+    if(caller_app>=10000U && caller_app<=19999U && target_id/100000U==caller_uid/100000U)
+        return app_id>=90000U && app_id<=98999U;
+    return 0;
+}
 // These are guest credentials only. The kernel UID, capabilities, SELinux
 // domain and SO_PEERCRED remain the host application's real credentials.
 static long identity_call(long nr,__u64* r) {
@@ -288,12 +304,14 @@ static long identity_call(long nr,__u64* r) {
     }
     if(nr==__NR_setuid || nr==__NR_setgid) {
         unsigned requested=(unsigned)r[0];if(requested==~0U)return -EINVAL;
-        if(guest_uid[1] && requested!=ids[0] && requested!=ids[2])return -EPERM;
-        if(!guest_uid[1])ids[0]=ids[2]=requested;
+        int isolated=isolated_child_allowed(guest_uid[1],requested);
+        if(guest_uid[1] && !isolated && requested!=ids[0] && requested!=ids[2])return -EPERM;
+        if(!guest_uid[1] || isolated)ids[0]=ids[2]=requested;
         ids[1]=requested;return 0;
     }
     unsigned count=(nr==__NR_setreuid || nr==__NR_setregid)?2:3;
     for(unsigned i=0;i<count;i++)if((unsigned)r[i]!=~0U && guest_uid[1]) {
+        if(isolated_child_allowed(guest_uid[1],(unsigned)r[i]))continue;
         if(count==2 && i==0) {if((unsigned)r[i]!=ids[0] && (unsigned)r[i]!=ids[1])return -EPERM;}
         else if((unsigned)r[i]!=ids[0] && (unsigned)r[i]!=ids[1] && (unsigned)r[i]!=ids[2])return -EPERM;
     }
@@ -393,6 +411,73 @@ static long prepared_exec(int dir,const char* path) {
 done:raw(__NR_close,fd,0,0,0,0,0);return result;
 }
 struct KernelAction {void (*handler)(int,siginfo_t*,void*);unsigned long flags;void (*restorer)(void);unsigned long mask;};
+static struct KernelAction guest_sigsys;
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1
+#endif
+static void memfd_stat_view(int fd,struct stat* st) {
+    // Android untrusted_app SELinux denies fchmod(memfd, 0555), leaving st_mode
+    // 0100777 even after ASharedMemory_setProt(PROT_READ) seals F_SEAL_FUTURE_WRITE.
+    // Reflect the kernel's actual read-only seal in st_mode so Chromium sees PROT_READ.
+    if(fd>=0 && S_ISREG(st->st_mode) && !st->st_nlink && (st->st_mode&0222)) {
+        long seals=raw(__NR_fcntl,fd,F_GET_SEALS,0,0,0,0);
+        if(seals>0 && (seals&(F_SEAL_WRITE|F_SEAL_FUTURE_WRITE)))st->st_mode&=~(mode_t)0222;
+    }
+}
+static long install_guest_seccomp(long nr,long arg0,long arg1,uintptr_t prog_addr) {
+    struct sock_fprog orig;
+    long rc=copy_from_user(&orig,prog_addr,sizeof(orig));
+    if(rc<0)return rc;
+    const unsigned prefix_len=13;
+    if(!orig.len || orig.len>4096-prefix_len)return -EINVAL;
+    size_t total=(size_t)(orig.len+prefix_len)*sizeof(struct sock_filter);
+    int slot=-1;char* buf=scratch_alloc(total,&slot);
+    if(!buf)return -ENOMEM;
+    struct sock_filter* out=(struct sock_filter*)buf;
+    // Allow syscalls originating from pocket-loader itself so guest seccomp filters
+    // (e.g. Chromium WebView SandboxedProcessService) never kill loader emulation.
+    out[0]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4);
+    out[1]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)(LOADER_BASE>>32),0,3);
+    out[2]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer));
+    out[3]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JGE|BPF_K,(uint32_t)LOADER_WINDOW,1,0);
+    out[4]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    // Allow memfd sealing fcntl(F_ADD_SEALS/F_GET_SEALS) used by libcutils ASharedMemory
+    // under sys.use_memfd=true (Chromium 95's Android seccomp policy predates memfd seals).
+    out[5]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr));
+    out[6]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_fcntl,0,6);
+    out[7]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])+4);
+    out[8]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,4);
+    out[9]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1]));
+    out[10]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_ADD_SEALS,1,0);
+    out[11]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_GET_SEALS,0,1);
+    out[12]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    size_t bytes=(size_t)orig.len*sizeof(struct sock_filter);
+    rc=0;
+    for(size_t off=0;off<bytes;) {
+        size_t chunk=bytes-off>PATH_LIMIT?PATH_LIMIT:bytes-off;
+        rc=copy_from_user((char*)(out+prefix_len)+off,(uintptr_t)orig.filter+off,chunk);
+        if(rc<0)break;
+        off+=chunk;
+    }
+    if(rc>=0) {
+        struct sock_fprog wrapped={(unsigned short)(orig.len+prefix_len),out};
+        rc=raw(nr,arg0,arg1,(long)&wrapped,0,0,0);
+    }
+    scratch_free(buf,total,slot);
+    return rc;
+}
 #include "proc_view.h"
 #include "firewall_runtime.h"
 #include "binder_runtime.h"
@@ -433,9 +518,25 @@ static int unix_send_path(long nr,__u64* r) {
 }
 static void path_call(long,__u64*,ucontext_t*);
 static void trapped(int signal,siginfo_t* info,void* opaque) {
-    (void)signal;ucontext_t* context=opaque;__u64* r=context->uc_mcontext.regs;
-    if(info->si_code!=SYS_SECCOMP || info->si_errno!=FILTER_MARKER || info->si_arch!=AUDIT_ARCH_AARCH64)
+    ucontext_t* context=opaque;__u64* r=context->uc_mcontext.regs;
+    if(info->si_code!=SYS_SECCOMP || info->si_errno!=FILTER_MARKER || info->si_arch!=AUDIT_ARCH_AARCH64) {
+        struct KernelAction act=guest_sigsys;
+        uintptr_t fn=(uintptr_t)act.handler;
+        if(fn==(uintptr_t)SIG_IGN)return;
+        if(fn && fn!=(uintptr_t)SIG_DFL) {
+            if(act.flags&SA_RESETHAND)memset(&guest_sigsys,0,sizeof(guest_sigsys));
+            unsigned long old_mask=0;
+            if(act.mask) {
+                unsigned long add=act.mask&~(1UL<<(SIGSYS-1));
+                raw(__NR_rt_sigprocmask,SIG_BLOCK,(long)&add,(long)&old_mask,8,0,0);
+            }
+            if(act.flags&SA_SIGINFO)act.handler(signal,info,opaque);
+            else ((void(*)(int))fn)(signal);
+            if(act.mask)raw(__NR_rt_sigprocmask,SIG_SETMASK,(long)&old_mask,0,8,0,0);
+            return;
+        }
         fail("unexpected SIGSYS",info->si_syscall);
+    }
     long nr=info->si_syscall;
     if(readonly_fd_dispatch(nr,r))return;
     if(ce_fd_dispatch(nr,r))return;
@@ -455,6 +556,14 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
     if(nr==__NR_mmap) {
         char source[64];struct stat st;
         if(!(r[3]&MAP_ANONYMOUS) && proc_fd_info((int)r[4],source,&st))r[0]=(uint64_t)-ENODEV;
+        else if(!(r[3]&MAP_ANONYMOUS) && (r[2]&PROT_WRITE) && (r[3]&MAP_PRIVATE) && (int)r[4]>=0) {
+            // AOSP 12L WebView 95 probes memfd protection with
+            // mmap(NULL, page_size, PROT_READ|PROT_WRITE, MAP_PRIVATE, fd, 0),
+            // expecting ashmem's -EPERM; F_SEAL_FUTURE_WRITE only blocks MAP_SHARED.
+            long seals=raw(__NR_fcntl,r[4],F_GET_SEALS,0,0,0,0);
+            if(seals>0 && (seals&F_SEAL_FUTURE_WRITE))r[0]=(uint64_t)-EPERM;
+            else r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        }
         else r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
         return;
     }
@@ -463,8 +572,13 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
     if(binder_dispatch(nr,r))return;
     if(external_statfs_dispatch(nr,r))return;
     if(nr==__NR_getdents64 && denylist_view){r[0]=denylist_getdents((int)r[0],r[1],r[2]);return;}
+    if(nr==__NR_fchmod) {
+        long rc=raw(nr,r[0],r[1],0,0,0,0);
+        if((rc==-EACCES || rc==-EPERM) && raw(__NR_fcntl,r[0],F_GET_SEALS,0,0,0,0)>=0)rc=0;
+        r[0]=rc;return;
+    }
     if(nr==__NR_fchdir || nr==__NR_ioctl || nr==__NR_close || nr==__NR_dup || nr==__NR_dup3 || nr==__NR_fcntl || nr==__NR_flock ||
-       nr==__NR_getdents64 || nr==__NR_fchmod || nr==__NR_fsync || nr==__NR_fdatasync || nr==__NR_fstatfs ||
+       nr==__NR_getdents64 || nr==__NR_fsync || nr==__NR_fdatasync || nr==__NR_fstatfs ||
        nr==__NR_fgetxattr || nr==__NR_fsetxattr || nr==__NR_flistxattr || nr==__NR_fremovexattr){
         r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);return;
     }
@@ -474,7 +588,8 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
             if(r[1]==8){r[0]=external_kernel_scope((unsigned)r[2]);return;}
             if(r[1]==7){r[0]=external_storage_mode;return;}
             if(r[1]==6){
-                if(!guest_identity || guest_uid[1]){r[0]=(uint64_t)-EPERM;return;}
+                if(!guest_identity) {r[0]=(uint64_t)-EPERM;return;}
+                if(guest_uid[1] && !(r[2]==0 && child_zygote_caller(guest_uid[1]))) {r[0]=(uint64_t)-EPERM;return;}
                 if(r[2]>4){r[0]=(uint64_t)-EINVAL;return;}
                 external_storage_mode=(unsigned)r[2];r[0]=0;return;
             }
@@ -487,9 +602,12 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
             if(guest_identity && r[1]==2){r[0]=binder_host_scope((unsigned)r[2]);return;}
             if(!guest_identity || r[1]!=1) {r[0]=(uint64_t)-ENOSYS;return;}
             if(r[2]>64) {r[0]=(uint64_t)-EINVAL;return;}
-            if(guest_uid[1]) {r[0]=(uint64_t)-EPERM;return;}
-            unsigned groups[64];long rc=copy_from_user(groups,r[3],r[2]*sizeof(unsigned));
-            if(!rc) {guest_group_count=(unsigned)r[2];memcpy(guest_groups,groups,r[2]*sizeof(unsigned));}
+            unsigned groups[64];long rc=r[2]?copy_from_user(groups,r[3],r[2]*sizeof(unsigned)):0;
+            if(!rc && guest_uid[1]) {
+                if(!child_zygote_caller(guest_uid[1]))rc=-EPERM;
+                else for(unsigned i=0;i<r[2];i++)if(!isolated_child_allowed(guest_uid[1],groups[i])){rc=-EPERM;break;}
+            }
+            if(!rc) {guest_group_count=(unsigned)r[2];if(r[2])memcpy(guest_groups,groups,r[2]*sizeof(unsigned));}
             r[0]=rc;return;
         }
         r[0]=raw(nr,0,0,0,0,0,0);return;
@@ -520,8 +638,31 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
         }
         r[0]=0;return;
     }
+    if(nr==__NR_prctl) {
+        if(r[0]==PR_SET_SECCOMP && r[1]==SECCOMP_MODE_FILTER)
+            r[0]=install_guest_seccomp(nr,r[0],r[1],r[2]);
+        else r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        return;
+    }
+    if(nr==__NR_seccomp) {
+        if(r[0]==SECCOMP_SET_MODE_FILTER)
+            r[0]=install_guest_seccomp(nr,r[0],r[1],r[2]);
+        else r[0]=raw(nr,r[0],r[1],r[2],r[3],r[4],r[5]);
+        return;
+    }
     if(nr==__NR_rt_sigaction) {
-        if(r[0]==SIGSYS && r[1]) {r[0]=(uint64_t)-EBUSY;return;}
+        if(r[0]==SIGSYS) {
+            if(r[3]!=8) {r[0]=(uint64_t)-EINVAL;return;}
+            struct KernelAction previous=guest_sigsys,next;
+            if(r[1]) {
+                long rc=copy_from_user(&next,r[1],sizeof(next));if(rc<0) {r[0]=rc;return;}
+            }
+            if(r[2]) {
+                long rc=copy_to_user(r[2],(const char*)&previous,sizeof(previous));if(rc<0) {r[0]=rc;return;}
+            }
+            if(r[1])guest_sigsys=next;
+            r[0]=0;return;
+        }
         struct KernelAction action;long address=r[1];
         if(address) {
             long rc=copy_from_user(&action,address,sizeof(action));if(rc<0) {r[0]=rc;return;}
@@ -612,6 +753,7 @@ static void trapped(int signal,siginfo_t* info,void* opaque) {
             memcpy(&st,(const void*)(uintptr_t)r[1],sizeof(st));
             orig=st;
             proc_stat_view((int)r[0],&st);
+            memfd_stat_view((int)r[0],&st);
             owner_read(&st);
             if(!equal((const char*)&st,(const char*)&orig,sizeof(st)))
                 memcpy((void*)(uintptr_t)r[1],&st,sizeof(st));
@@ -685,10 +827,10 @@ __attribute__((noinline)) static void path_dispatch(long nr,__u64* r,ucontext_t*
             memcpy(&st,(const void*)(uintptr_t)r[2],sizeof(st));
             orig=st;
             if(!(a[3]&AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) && !st.st_nlink) {
-                if(!mapped[0] && (a[3]&AT_EMPTY_PATH))proc_stat_view((int)a[0],&st);
+                if(!mapped[0] && (a[3]&AT_EMPTY_PATH)) {proc_stat_view((int)a[0],&st);memfd_stat_view((int)a[0],&st);}
                 else {
                     long fd=raw(__NR_openat,a[0],a[1],O_PATH|O_CLOEXEC,0,0,0);
-                    if(fd>=0) {proc_stat_view((int)fd,&st);raw(__NR_close,fd,0,0,0,0,0);}
+                    if(fd>=0) {proc_stat_view((int)fd,&st);memfd_stat_view((int)fd,&st);raw(__NR_close,fd,0,0,0,0,0);}
                 }
             }
             // Magisk's preinit partition: setup.sh backs it with a persistent
@@ -846,7 +988,15 @@ static void install_filter(void) {
     JUMP(BPF_JMP|BPF_JEQ|BPF_K,AF_INET6,1,0);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
     STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
-    const unsigned numbers[]={__NR_close,__NR_dup,__NR_dup3,__NR_flock,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
+    // Trap prctl(PR_SET_SECCOMP, ...) so guest seccomp filters allow loader syscalls.
+    JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_prctl,0,6);
+    STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])+4);
+    JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,2);
+    STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0]));
+    JUMP(BPF_JMP|BPF_JEQ|BPF_K,PR_SET_SECCOMP,1,0);
+    STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    STMT(BPF_RET|BPF_K,SECCOMP_RET_TRAP|FILTER_MARKER);
+    const unsigned numbers[]={__NR_close,__NR_dup,__NR_dup3,__NR_flock,__NR_seccomp,__NR_openat,__NR_newfstatat,__NR_faccessat,__NR_readlinkat,
         __NR_getdents64,__NR_fchmod,__NR_fsync,__NR_fdatasync,
         __NR_fstatfs,__NR_fgetxattr,__NR_fsetxattr,__NR_flistxattr,__NR_fremovexattr,
         __NR_sendto,__NR_sendmsg,__NR_sendmmsg,__NR_ftruncate,__NR_sendfile,__NR_splice,__NR_copy_file_range,
