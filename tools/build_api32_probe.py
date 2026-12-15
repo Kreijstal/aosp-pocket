@@ -42,6 +42,7 @@ from build_api32_crypto import build_crypto
 from build_api32_media import build as build_media,binaries as media_binaries
 from build_api32_camera import build_camera
 from build_api32_sensors import build_sensors
+from build_api32_drm import build_drm
 from build_api32_adbd import build as build_adbd
 from build_api32_microg import build_jar as build_microg_jar
 from build_boot import reserve_interpreter
@@ -329,6 +330,7 @@ def main():
         generated.update(media_binaries(reference));executables.update(media_binaries(reference))
         generated['system/lib64/libpocket_camera_api32.so']=build_camera(args.ndk.resolve())
         generated['system/lib64/libpocket_sensors_api32.so']=build_sensors(args.ndk.resolve())
+        generated['system/lib64/libpocket_drm_api32.so']=build_drm(args.ndk.resolve())
         generated['system/lib64/libpocket_adbd_api32.so']=build_adbd(args.ndk.resolve())
         generated['system/bin/adbd']=reference/'apex/com.android.adbd/bin/adbd';executables.add('system/bin/adbd')
     queue = [(name, generated.get(name, reference / name)) for name in executables if name != 'system/bin/pocket-loader']

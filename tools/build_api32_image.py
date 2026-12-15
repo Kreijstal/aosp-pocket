@@ -52,7 +52,7 @@ REQUIRED=('system/bin/pocket-loader','system/bin/pocket-init-api32','system/bin/
     'system/framework/pocket-zygote.jar','system/framework/pocket-tools.jar',
     'system/bin/mediaextractor','system/bin/mediaserver','system/bin/mediaswcodec','system/bin/adbd',
     'system/lib64/libpocket_media_api32.so','system/lib64/libpocket_camera_api32.so',
-    'system/lib64/libpocket_sensors_api32.so',
+    'system/lib64/libpocket_sensors_api32.so','system/lib64/libpocket_drm_api32.so',
     'system/lib64/libpocket_adbd_api32.so','system/etc/permissions/pocket-camera.xml',
     'system/bin/abb','system/bin/am','system/bin/cmd','system/bin/dumpsys','system/bin/input',
     'system/bin/pm','system/bin/settings','system/bin/wm','vendor/etc/external_camera_config.xml',

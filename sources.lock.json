@@ -964,7 +964,8 @@
           "keymaster",
           "security",
           "gatekeeper",
-          "sensors"
+          "sensors",
+          "drm"
         ]
       },
       {

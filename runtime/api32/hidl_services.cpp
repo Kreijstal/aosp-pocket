@@ -45,6 +45,14 @@ sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(
         if(!create)fprintf(stderr,"API32_SENSORS_PROVIDER_UNAVAILABLE error=%s\n",library?"symbol":dlerror());
         return create?create(descriptor.c_str()):nullptr;
     }
+    // Host MediaDrm: in-process IDrmFactory@1.0 forwarding host Android MediaDrm.
+    if(instance=="default" && descriptor=="android.hardware.drm@1.0::IDrmFactory") {
+        static void* library=dlopen("/system/lib64/libpocket_drm_api32.so",RTLD_NOW|RTLD_LOCAL);
+        using Factory=hidl::base::V1_0::IBase*(*)(const char*);
+        static auto create=library?reinterpret_cast<Factory>(dlsym(library,"pocketCreateDrmService32")):nullptr;
+        if(!create)fprintf(stderr,"API32_DRM_PROVIDER_UNAVAILABLE error=%s\n",library?"symbol":dlerror());
+        return create?create(descriptor.c_str()):nullptr;
+    }
     if(instance=="default" &&
        (descriptor=="android.hardware.graphics.mapper@2.0::IMapper" ||
         descriptor=="android.hardware.graphics.allocator@2.0::IAllocator" ||

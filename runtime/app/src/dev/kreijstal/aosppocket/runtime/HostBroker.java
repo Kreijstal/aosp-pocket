@@ -27,6 +27,7 @@ final class HostBroker implements AutoCloseable {
     private final File root;
     private final boolean api32Dns;
     private final HostSensors hostSensors;
+    private final HostDrm hostDrm=new HostDrm();
     private final LocalSocket bound=new LocalSocket();
     private final LocalServerSocket server;
     private final ThreadPoolExecutor workers=new ThreadPoolExecutor(4,4,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(8));
@@ -91,7 +92,7 @@ final class HostBroker implements AutoCloseable {
             DataInputStream in=new DataInputStream(peer.getInputStream());
             DataOutputStream out=new DataOutputStream(peer.getOutputStream());
             if(in.readInt()!=HostWire.MAGIC)throw new IOException("Unsupported host bridge protocol");
-            int op=in.readInt();byte[] request=HostWire.read(in,op==HostWire.PLAYBACK?HostWire.MAX:16384);
+            int op=in.readInt();byte[] request=HostWire.read(in,(op==HostWire.PLAYBACK || op==HostWire.DRM)?HostWire.MAX:16384);
             if(op==HostWire.SENSORS_STREAM && !closed) {
                 out.writeInt(0);HostWire.write(out,new byte[0]);out.flush();
                 handoff=true;
@@ -153,6 +154,7 @@ final class HostBroker implements AutoCloseable {
         }
         if(op==HostWire.PLAYBACK)return json(HostMedia.play(context,request));
         if(op==HostWire.SENSORS_LIST)return hostSensors.listBytes();
+        if(op==HostWire.DRM)return hostDrm.handle(request);
         JSONObject args=request.length==0?new JSONObject():new JSONObject(new String(request,StandardCharsets.UTF_8));
         switch(op) {
         case HostWire.CONTACTS:require(Manifest.permission.READ_CONTACTS);return json(contacts());
@@ -317,6 +319,7 @@ final class HostBroker implements AutoCloseable {
     }
     @Override public void close() {
         closed=true;
+        hostDrm.close();
         try{server.close();}catch(IOException ignored){}
         try{bound.close();}catch(IOException ignored){}
         for(LocalSocket c:clients)try{c.close();}catch(IOException ignored){}
