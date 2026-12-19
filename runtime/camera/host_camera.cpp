@@ -139,6 +139,8 @@ int hostCameraOpen(const std::string& id, uint32_t width, uint32_t height, int f
     }
     // Frames arrive at the stream rate; a stalled host must not hang the capture pipeline.
     setTimeout(fd, 3);
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     fprintf(stderr, "POCKET_CAMERA_HOST_STREAM id=%s size=%ux%u fps=%d open=1\n", id.c_str(), width, height, fps);
     return fd;
 }

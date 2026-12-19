@@ -108,7 +108,7 @@ final class HostBroker implements AutoCloseable {
                 catch(Exception error){out.writeInt(503);HostWire.write(out,("Guest audio output unavailable: "+error.getClass().getSimpleName()).getBytes(StandardCharsets.UTF_8));out.flush();return;}
             }
             if(op==HostWire.CAMERA_STREAM && !closed) {
-                try {require(Manifest.permission.CAMERA);HostMedia.cameraStream(context,new JSONObject(new String(request,StandardCharsets.UTF_8)),out);return;}
+                try {require(Manifest.permission.CAMERA);HostMedia.cameraStream(context,peer,new JSONObject(new String(request,StandardCharsets.UTF_8)),out);return;}
                 catch(SecurityException denied){out.writeInt(403);HostWire.write(out,denied.getMessage().getBytes(StandardCharsets.UTF_8));out.flush();return;}
                 catch(IllegalArgumentException invalid){out.writeInt(400);HostWire.write(out,"Invalid camera stream request".getBytes(StandardCharsets.UTF_8));out.flush();return;}
                 catch(IOException ended){if(ended instanceof java.net.SocketTimeoutException || closed)return;throw ended;}

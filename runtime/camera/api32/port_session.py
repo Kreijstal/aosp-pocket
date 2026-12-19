@@ -122,6 +122,10 @@ path.write_text(edit(path.read_text(), path.name, [
     ~V4L2Frame() override;''', '''              uint32_t dataSize, uint64_t offset);
     // Pocket: a frame received from the host, owned in memory instead of mmap'ed from V4L2.
     V4L2Frame(uint32_t w, uint32_t h, uint32_t fourcc, std::vector<uint8_t>&& data);
+    std::vector<uint8_t> takeHeapData() {
+        std::lock_guard<std::mutex> lk(mLock);
+        return std::move(mHeapData);
+    }
     ~V4L2Frame() override;'''),
 ('''    uint8_t* mData = nullptr;
     bool  mMapped = false;
@@ -129,4 +133,11 @@ path.write_text(edit(path.read_text(), path.name, [
     bool  mMapped = false;
     std::vector<uint8_t> mHeapData;
 };'''),
+]))
+path = root / 'include/ext_device_v3_4_impl/ExternalCameraDeviceSession.h'
+path.write_text(edit(path.read_text(), path.name, [
+('''    size_t mNumDequeuedV4l2Buffers = 0;
+    uint32_t mMaxV4L2BufferSize = 0;''', '''    size_t mNumDequeuedV4l2Buffers = 0;
+    uint32_t mMaxV4L2BufferSize = 0;
+    std::vector<std::vector<uint8_t>> mFreeHostBuffers;'''),
 ]))

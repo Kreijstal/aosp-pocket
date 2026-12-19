@@ -88,7 +88,7 @@ final class HostMedia {
      * Continuous host camera frames for the guest camera HAL. After the reply, each frame is [int32 length]
      * [int64 sensor timestamp ns] and tightly packed I420 (Y, U, V), until the guest closes the socket.
      */
-    static void cameraStream(Context context,JSONObject args,DataOutputStream out) throws Exception {
+    static void cameraStream(Context context,LocalSocket peer,JSONObject args,DataOutputStream out) throws Exception {
         String id=args.getString("id");int width=args.getInt("width"),height=args.getInt("height"),fps=args.optInt("fps",30);
         CameraManager manager=(CameraManager)context.getSystemService(Context.CAMERA_SERVICE);
         CameraCharacteristics characteristics=manager.getCameraCharacteristics(id);
@@ -96,12 +96,19 @@ final class HostMedia {
         Size[] supported=map==null?null:map.getOutputSizes(ImageFormat.YUV_420_888);
         if(supported==null || !Arrays.asList(supported).contains(new Size(width,height)) || width%2!=0 || height%2!=0 || fps<1)
             throw new IllegalArgumentException("Requested camera stream is not supported by the host");
-        // The AE range whose upper bound is closest to the requested rate, preferring ones that can reach it.
+        // Pick the AE range whose upper bound is closest to fps (preferring >= fps), and break ties
+        // toward the HIGHEST lower bound (e.g. [30,30] or [15,30] instead of [7,30]) so indoor AE
+        // does not drop video recording frame rate to 5-7 fps.
         android.util.Range<Integer> range=null;
         android.util.Range<Integer>[] ranges=characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        if(ranges!=null)for(android.util.Range<Integer> r:ranges)
-            if(range==null || Math.abs(r.getUpper()-fps)<Math.abs(range.getUpper()-fps) ||
-               (r.getUpper().equals(range.getUpper()) && r.getLower()<range.getLower()))range=r;
+        if(ranges!=null)for(android.util.Range<Integer> r:ranges) {
+            if(range==null) { range=r; continue; }
+            int dNew=Math.abs(r.getUpper()-fps), dCur=Math.abs(range.getUpper()-fps);
+            if(dNew<dCur ||
+               (dNew==dCur && r.getUpper()>=fps && range.getUpper()<fps) ||
+               (r.getUpper().equals(range.getUpper()) && r.getLower()>range.getLower())) range=r;
+        }
+        try { if(peer!=null)peer.setSendBufferSize(4*1024*1024); } catch(Exception ignored) {}
         // A reconfiguring guest session opens its next stream while the previous one is still closing.
         if(!cameraUse.tryAcquire(3,TimeUnit.SECONDS))throw new IllegalStateException("Host camera is already in use by the guest");
         HandlerThread thread=new HandlerThread("PocketCameraStream");thread.start();Handler handler=new Handler(thread.getLooper());
@@ -110,14 +117,64 @@ final class HostMedia {
         CountDownLatch configured=new CountDownLatch(1),ended=new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicLong lastFrame=new java.util.concurrent.atomic.AtomicLong();
         Runnable fail=()->{configured.countDown();ended.countDown();};
-        try(ImageReader reader=ImageReader.newInstance(width,height,ImageFormat.YUV_420_888,3)) {
-            byte[] frame=new byte[width*height*3/2];
+        final int frameBytes=width*height*3/2;
+        final int packetBytes=12+frameBytes;
+        final Object slotLock=new Object();
+        final byte[][] pendingSlot=new byte[1][];
+        final byte[][] freeSlot=new byte[][]{new byte[packetBytes],new byte[packetBytes]};
+        final int[] freeCount=new int[]{2};
+        final byte[][] uvScratch=new byte[1][];
+        Thread writer=new Thread(()->{
+            try {
+                while(!cancelled.get()) {
+                    byte[] pkt;
+                    synchronized(slotLock) {
+                        while(pendingSlot[0]==null && !cancelled.get()) slotLock.wait(200);
+                        if(cancelled.get()) break;
+                        pkt=pendingSlot[0];
+                        pendingSlot[0]=null;
+                    }
+                    out.write(pkt,0,packetBytes);
+                    out.flush();
+                    synchronized(slotLock) {
+                        if(freeCount[0]<freeSlot.length) freeSlot[freeCount[0]++]=pkt;
+                    }
+                }
+            } catch(Exception error) {
+                failed.compareAndSet(null,error);
+                ended.countDown();
+            }
+        },"PocketCameraWriter");
+        try(ImageReader reader=ImageReader.newInstance(width,height,ImageFormat.YUV_420_888,4)) {
             reader.setOnImageAvailableListener(source->{
                 try(Image image=source.acquireLatestImage()) {
                     if(image==null || cancelled.get())return;
-                    packI420(image,frame,width,height);
-                    synchronized(out){out.writeInt(frame.length);out.writeLong(image.getTimestamp());out.write(frame);out.flush();}
+                    byte[] pkt;
+                    synchronized(slotLock) {
+                        if(freeCount[0]>0) {
+                            pkt=freeSlot[--freeCount[0]];
+                        } else if(pendingSlot[0]!=null) {
+                            // Writer is busy on the previous frame; overwrite the unsent slot with the fresher frame.
+                            pkt=pendingSlot[0];
+                            pendingSlot[0]=null;
+                        } else {
+                            return;
+                        }
+                    }
+                    long ts=image.getTimestamp();
+                    pkt[0]=(byte)(frameBytes>>>24); pkt[1]=(byte)(frameBytes>>>16);
+                    pkt[2]=(byte)(frameBytes>>>8);  pkt[3]=(byte)(frameBytes);
+                    pkt[4]=(byte)(ts>>>56); pkt[5]=(byte)(ts>>>48); pkt[6]=(byte)(ts>>>40); pkt[7]=(byte)(ts>>>32);
+                    pkt[8]=(byte)(ts>>>24); pkt[9]=(byte)(ts>>>16); pkt[10]=(byte)(ts>>>8); pkt[11]=(byte)(ts);
+                    packI420(image,pkt,12,width,height,uvScratch);
                     lastFrame.set(SystemClock.elapsedRealtime());
+                    synchronized(slotLock) {
+                        if(pendingSlot[0]!=null && freeCount[0]<freeSlot.length) {
+                            freeSlot[freeCount[0]++]=pendingSlot[0];
+                        }
+                        pendingSlot[0]=pkt;
+                        slotLock.notifyAll();
+                    }
                 } catch(Exception error){failed.compareAndSet(null,error);ended.countDown();}
             },handler);
             manager.openCamera(id,new CameraDevice.StateCallback() {
@@ -138,11 +195,10 @@ final class HostMedia {
             request.addTarget(reader.getSurface());
             if(range!=null)request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,range);
             // The reply precedes every frame: the repeating request starts only after it is written.
-            synchronized(out) {
-                out.writeInt(0);HostWire.write(out,new JSONObject().put("width",width).put("height",height).put("format","i420")
-                    .put("fps_range",range==null?JSONObject.NULL:new JSONArray().put(range.getLower()).put(range.getUpper()))
-                    .toString().getBytes(StandardCharsets.UTF_8));out.flush();
-            }
+            out.writeInt(0);HostWire.write(out,new JSONObject().put("width",width).put("height",height).put("format","i420")
+                .put("fps_range",range==null?JSONObject.NULL:new JSONArray().put(range.getLower()).put(range.getUpper()))
+                .toString().getBytes(StandardCharsets.UTF_8));out.flush();
+            writer.start();
             lastFrame.set(SystemClock.elapsedRealtime());
             session.get().setRepeatingRequest(request.build(),null,handler);
             // Ends when the guest closes the stream (the next write fails) or the host camera stops delivering.
@@ -151,22 +207,57 @@ final class HostMedia {
             if(failed.get()!=null)throw failed.get();
         } finally {
             cancelled.set(true);
+            synchronized(slotLock){slotLock.notifyAll();}
             try{if(session.get()!=null)session.get().close();}catch(Exception ignored){}
             if(camera.get()!=null)camera.get().close();
-            thread.quitSafely();try{thread.join(1000);}finally{cameraUse.release();}
+            thread.quitSafely();
+            try{thread.join(1000);}catch(InterruptedException ignored){}
+            try{if(writer.isAlive())writer.join(1000);}catch(InterruptedException ignored){}
+            cameraUse.release();
         }
     }
-    private static void packI420(Image image,byte[] out,int width,int height) {
-        Image.Plane[] planes=image.getPlanes();int offset=0;
-        ByteBuffer y=planes[0].getBuffer();int stride=planes[0].getRowStride();
-        for(int row=0;row<height;row++){y.position(row*stride);y.get(out,offset,width);offset+=width;}
+    private static void packI420(Image image,byte[] out,int offset,int width,int height,byte[][] uvScratchHolder) {
+        Image.Plane[] planes=image.getPlanes();
+        ByteBuffer y=planes[0].getBuffer();int yStride=planes[0].getRowStride();
+        if(yStride==width) {
+            y.position(0);y.get(out,offset,width*height);offset+=width*height;
+        } else {
+            for(int row=0;row<height;row++){y.position(row*yStride);y.get(out,offset,width);offset+=width;}
+        }
         int cw=width/2,ch=height/2;
         for(int p=1;p<3;p++) {
-            ByteBuffer plane=planes[p].getBuffer();int rowStride=planes[p].getRowStride(),pixelStride=planes[p].getPixelStride();
-            for(int row=0;row<ch;row++) {
-                int base=row*rowStride;
-                if(pixelStride==1){plane.position(base);plane.get(out,offset,cw);offset+=cw;}
-                else for(int col=0;col<cw;col++)out[offset++]=plane.get(base+col*pixelStride);
+            ByteBuffer plane=planes[p].getBuffer();
+            int rowStride=planes[p].getRowStride(),pixelStride=planes[p].getPixelStride();
+            if(pixelStride==1) {
+                if(rowStride==cw) {
+                    plane.position(0);plane.get(out,offset,cw*ch);offset+=cw*ch;
+                } else {
+                    for(int row=0;row<ch;row++){plane.position(row*rowStride);plane.get(out,offset,cw);offset+=cw;}
+                }
+            } else {
+                // Bulk copy the entire semi-planar chroma buffer once into a reusable byte[] array
+                // instead of calling DirectByteBuffer.get(int) ~1M times per 1080p frame.
+                int need=(ch-1)*rowStride+(cw-1)*pixelStride+1;
+                int avail=Math.min(need,plane.limit());
+                byte[] scratch=uvScratchHolder[0];
+                if(scratch==null || scratch.length<avail){scratch=new byte[avail];uvScratchHolder[0]=scratch;}
+                plane.position(0);plane.get(scratch,0,avail);
+                if(pixelStride==2) {
+                    for(int row=0;row<ch;row++) {
+                        int rowOut=offset,src=row*rowStride,limit=Math.min(src+(cw<<1),avail);
+                        for(;src<limit;src+=2)out[offset++]=scratch[src];
+                        offset=rowOut+cw;
+                    }
+                } else {
+                    for(int row=0;row<ch;row++) {
+                        int rowOut=offset,base=row*rowStride;
+                        for(int col=0;col<cw;col++) {
+                            int idx=base+col*pixelStride;
+                            if(idx<avail)out[offset++]=scratch[idx];
+                        }
+                        offset=rowOut+cw;
+                    }
+                }
             }
         }
     }

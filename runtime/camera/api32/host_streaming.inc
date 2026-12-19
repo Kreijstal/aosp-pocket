@@ -13,6 +13,7 @@ int ExternalCameraDeviceSession::v4l2StreamOffLocked() {
                 __FUNCTION__, mNumDequeuedV4l2Buffers);
             return -1;
         }
+        mFreeHostBuffers.clear();
     }
     mV4L2BufferCount = 0;
 
@@ -87,6 +88,7 @@ sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t
         return ret;
     }
 
+    std::vector<uint8_t> data;
     {
         std::unique_lock<std::mutex> lk(mV4l2BufferLock);
         if (mNumDequeuedV4l2Buffers == mV4L2BufferCount) {
@@ -95,16 +97,26 @@ sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t
                 return ret;
             }
         }
+        if (!mFreeHostBuffers.empty()) {
+            data = std::move(mFreeHostBuffers.back());
+            mFreeHostBuffers.pop_back();
+        }
     }
 
-    // Pocket: one host frame per request; the count above still bounds frames in flight.
-    std::vector<uint8_t> data(mMaxV4L2BufferSize);
+    // Pocket: reuse pre-allocated host frame buffers to avoid per-frame mmap/page-fault overhead.
+    if (data.size() != mMaxV4L2BufferSize) {
+        data.resize(mMaxV4L2BufferSize);
+    }
     int64_t hostTimestamp;
     ATRACE_BEGIN("hostCameraRead");
     int readRet = ::pocket::hostCameraRead(mV4l2Fd.get(), data, &hostTimestamp);
     ATRACE_END();
     if (readRet != 0) {
         ALOGE("%s: host frame read failed: %d", __FUNCTION__, readRet);
+        std::lock_guard<std::mutex> lk(mV4l2BufferLock);
+        if (mFreeHostBuffers.size() < mV4L2BufferCount && data.size() == mMaxV4L2BufferSize) {
+            mFreeHostBuffers.push_back(std::move(data));
+        }
         return ret;
     }
     // Pocket: forward the host's real sensor timestamp (BOOTTIME when timestampSource == REALTIME).
@@ -128,10 +140,14 @@ sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t
 void ExternalCameraDeviceSession::enqueueV4l2Frame(const sp<V4L2Frame>& frame) {
     ATRACE_CALL();
     frame->unmap();
+    std::vector<uint8_t> recycled = frame->takeHeapData();
 
     {
         std::lock_guard<std::mutex> lk(mV4l2BufferLock);
         mNumDequeuedV4l2Buffers--;
+        if (mFreeHostBuffers.size() < mV4L2BufferCount && recycled.size() == mMaxV4L2BufferSize) {
+            mFreeHostBuffers.push_back(std::move(recycled));
+        }
     }
     mV4L2BufferReturned.notify_one();
 }
