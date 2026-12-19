@@ -184,7 +184,6 @@ public:
     bool readVec(hidl_vec<uint8_t>* out) {
         uint32_t len = 0;
         if (!readU32(&len) || len > static_cast<size_t>(end_ - ptr_)) return false;
-        out->setToExternal(const_cast<uint8_t*>(ptr_), len, false);
         hidl_vec<uint8_t> copy;
         copy.resize(len);
         if (len > 0) memcpy(copy.data(), ptr_, len);
@@ -195,7 +194,6 @@ public:
     bool readString(hidl_string* out) {
         uint32_t len = 0;
         if (!readU32(&len) || len > static_cast<size_t>(end_ - ptr_)) return false;
-        out->setToExternal(reinterpret_cast<const char*>(ptr_), len);
         std::string copy(reinterpret_cast<const char*>(ptr_), len);
         *out = copy;
         ptr_ += len;
