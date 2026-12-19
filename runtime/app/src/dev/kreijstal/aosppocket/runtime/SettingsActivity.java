@@ -15,7 +15,7 @@ import dev.kreijstal.aosppocket.bridge.AndroidVersions;
 /** Management lives on its own page, away from the guest display. */
 public final class SettingsActivity extends RuntimeActivity {
     private Button install, start, stop, apk, lastApp;
-    private Spinner version, attestation;
+    private Spinner version, attestation, displayScale;
     private final List<Integer> versionSdks=new ArrayList<>();
     private TextView performance;
     private TextView adminStatus;
@@ -121,6 +121,23 @@ public final class SettingsActivity extends RuntimeActivity {
             @Override public void onNothingSelected(AdapterView<?> parent) { }
         });
         layout.addView(version);
+        TextView scaleHeading = new TextView(this);
+        scaleHeading.setText("Display resolution (SwiftShader speed)");
+        scaleHeading.setTextSize(15);
+        layout.addView(scaleHeading);
+        displayScale = new Spinner(this);
+        displayScale.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                if (updating || runtime == null) return;
+                int chosen = GuestService.DISPLAY_SCALES[position];
+                if (chosen == runtime.displayScale()) return;
+                runtime.setDisplayScale(chosen);
+                Toast.makeText(SettingsActivity.this,
+                    "Display scale " + chosen + "% applies next time Android starts.", Toast.LENGTH_LONG).show();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        });
+        layout.addView(displayScale);
         LinearLayout controls = new LinearLayout(this);
         install = button("Import guest", controls, v -> importGuest());
         start = button("Start", controls, v -> requestStart());
@@ -220,6 +237,25 @@ public final class SettingsActivity extends RuntimeActivity {
         updating = true;
         if (ready) version.setSelection(Math.max(0,versionSdks.indexOf(runtime.selectedSdk())), false);
         version.setEnabled(ready && !runtime.running() && !runtime.starting() && !runtime.preparing() && !runtime.stopping());
+        if (displayScale != null) {
+            if (ready && displayScale.getAdapter() == null) {
+                List<String> labels = new ArrayList<>();
+                dev.kreijstal.aosppocket.bridge.DisplayGeometry base = runtime.hostDisplay();
+                for (int pct : GuestService.DISPLAY_SCALES) {
+                    dev.kreijstal.aosppocket.bridge.DisplayGeometry g = base.scaled(pct);
+                    String tag = pct == 50 ? "Fastest" : pct == 67 ? "Fast" : pct == 75 ? "Balanced" : "Native";
+                    labels.add(pct + "% · " + tag + " (" + g.width + " × " + g.height + " · " + g.densityDpi + " dpi)");
+                }
+                displayScale.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+            }
+            if (ready) {
+                int idx = 1;
+                for (int i = 0; i < GuestService.DISPLAY_SCALES.length; i++)
+                    if (GuestService.DISPLAY_SCALES[i] == runtime.displayScale()) { idx = i; break; }
+                displayScale.setSelection(idx, false);
+            }
+            displayScale.setEnabled(ready && runtime.directBackend() && !runtime.starting() && !runtime.preparing() && !runtime.stopping());
+        }
         if (attestation != null) attestation.setSelection(
             Math.max(0,AttestationBackend.VALUES.indexOf(runtime == null ? AttestationBackend.get(this) : runtime.attestationBackend())), false);
         updating = false;

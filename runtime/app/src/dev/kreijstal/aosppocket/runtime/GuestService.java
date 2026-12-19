@@ -38,6 +38,7 @@ public final class GuestService extends Service {
     private String message;
     int width, height, dpi;
     private int sdk, legacyWidth, legacyHeight, legacyDpi;
+    private int directScale = 67;
     private DisplayGeometry hostDisplay;
     private int hostRefreshHz = 60;
     private DirectSession direct;
@@ -206,10 +207,24 @@ public final class GuestService extends Service {
         if (running() || starting || preparing()) throw new java.io.IOException("Stop Android before resetting the guest keystore");
         return AttestationBackend.resetGuestKeystore(DirectImage.root(this, sdk));
     }
+    static final int[] DISPLAY_SCALES = {50, 67, 75, 100};
+    int displayScale() { return directScale; }
+    DisplayGeometry hostDisplay() { return hostDisplay; }
+    void setDisplayScale(int percent) {
+        if (percent != 50 && percent != 67 && percent != 75 && percent != 100) return;
+        if (percent == directScale) return;
+        directScale = percent;
+        getSharedPreferences("guest-display", MODE_PRIVATE).edit().putInt("direct_scale", percent).apply();
+        geometry();
+        changed();
+        if (running()) stopGuest();
+        message("Display scale: " + percent + "% (" + width + " × " + height + "). Tap Start.");
+    }
     private void geometry() {
-        width = directBackend() ? hostDisplay.width : legacyWidth;
-        height = directBackend() ? hostDisplay.height : legacyHeight;
-        dpi = directBackend() ? hostDisplay.densityDpi : legacyDpi;
+        DisplayGeometry active = hostDisplay.scaled(directScale);
+        width = directBackend() ? active.width : legacyWidth;
+        height = directBackend() ? active.height : legacyHeight;
+        dpi = directBackend() ? active.densityDpi : legacyDpi;
     }
     private void bootDirect() {
         if (direct != null) return;
@@ -250,9 +265,9 @@ public final class GuestService extends Service {
         DisplayMetrics metrics = new DisplayMetrics();
         android.view.Display display = ((WindowManager)getSystemService(WINDOW_SERVICE)).getDefaultDisplay();
         display.getRealMetrics(metrics);
-        // Same default as VMOS: the guest runs at the host's refresh rate.
+        // Cap software-rendered guest vsync at 60 Hz even on 120 Hz host displays.
         float refresh = display.getRefreshRate();
-        hostRefreshHz = refresh >= 1 && refresh <= 120 ? Math.round(refresh) : 60;
+        hostRefreshHz = refresh >= 1 && refresh <= 60 ? Math.round(refresh) : 60;
         hostDisplay=new DisplayGeometry(Math.min(metrics.widthPixels,metrics.heightPixels),
             Math.max(metrics.widthPixels,metrics.heightPixels),metrics.densityDpi);
         width = Math.min(metrics.widthPixels, metrics.heightPixels);
@@ -261,6 +276,9 @@ public final class GuestService extends Service {
         height = Math.max(metrics.widthPixels, metrics.heightPixels) - Math.round(48 * metrics.density);
         dpi = metrics.densityDpi;
         SharedPreferences geometry = getSharedPreferences("guest-display", MODE_PRIVATE);
+        int defaultScale = hostDisplay.width >= 900 ? 67 : 100;
+        int savedScale = geometry.getInt("direct_scale", defaultScale);
+        directScale = (savedScale == 50 || savedScale == 67 || savedScale == 75 || savedScale == 100) ? savedScale : defaultScale;
         width = geometry.getInt("width", width);
         height = geometry.getInt("height", height);
         dpi = geometry.getInt("dpi", dpi);

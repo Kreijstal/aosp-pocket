@@ -32,6 +32,12 @@ public final class DisplayGeometryTest {
         try{DisplayGeometry.read(new DataInputStream(new ByteArrayInputStream(oldProtocol)));throw new AssertionError("PNG protocol accepted by the shared-frame client");}
         catch(IOException expected){}
         require(new DisplayGeometry(2160,3840,640).maximumFrameBytes()>8*1024*1024,"Native 4K frame limit");
+        require(phone.scaled(100).equals(phone),"100% scale is identity");
+        require(phone.scaled(50).equals(new DisplayGeometry(540,1200,210)),"50% scale preserves aspect and even alignment");
+        DisplayGeometry fast=phone.scaled(67);
+        require((fast.width&1)==0 && (fast.height&1)==0 && fast.width==724 && fast.height==1608 && fast.densityDpi==281,"67% scale rounds to even pixels");
+        try{phone.scaled(10);throw new AssertionError("Invalid scale accepted");}catch(IllegalArgumentException expected){}
+        try{phone.scaled(150);throw new AssertionError("Overscale accepted");}catch(IllegalArgumentException expected){}
         reject(0,2400,420);reject(1080,-1,420);reject(1080,2400,0);reject(8192,8192,420);
         System.out.println("PASS: host geometry, aspect-preserving cards/windows, boot properties, versioned handshake and frame bounds");
     }

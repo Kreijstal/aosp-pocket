@@ -13,6 +13,15 @@ public final class DisplayGeometry {
                 densityDpi<1 || densityDpi>1280)throw new IllegalArgumentException("Unsupported guest display geometry");
         this.width=width;this.height=height;this.densityDpi=densityDpi;
     }
+    /** Scales pixel dimensions (even-aligned for gralloc/YUV) and density together. */
+    public DisplayGeometry scaled(int percent) {
+        if(percent<25 || percent>100)throw new IllegalArgumentException("Unsupported display scale");
+        if(percent==100)return this;
+        int w=Math.max(2,((width*percent+50)/100)&~1);
+        int h=Math.max(2,((height*percent+50)/100)&~1);
+        int d=Math.max(120,(densityDpi*percent+50)/100);
+        return new DisplayGeometry(w,h,d);
+    }
     public int[] fit(int availableWidth,int availableHeight) {
         int w=Math.max(1,availableWidth),h=Math.max(1,availableHeight);
         if((long)w*height<=(long)h*width)h=Math.max(1,(int)((long)w*height/width));

@@ -131,17 +131,201 @@ static void* server(void* opaque) {
     }
     return NULL;
 }
+#if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
+#define POCKET_MAX_OVERLAY_LAYERS 32
+static bool valid_overlay_handle(const native_handle_t* handle,int* out_w,int* out_h,int* out_fmt,size_t* out_stride) {
+    if(!handle)return false;
+    const struct private_handle_t* h=(const struct private_handle_t*)handle;
+    if(handle->version!=(int)sizeof(native_handle_t) || handle->numFds!=1 || handle->numInts<0 ||
+       (size_t)handle->numInts!=(sizeof(*h)-sizeof(native_handle_t))/sizeof(int)-1 ||
+       h->magic!=0x3141592 || h->flags || h->offset || h->size<0)return false;
+    if(h->format!=HAL_PIXEL_FORMAT_RGBA_8888 && h->format!=HAL_PIXEL_FORMAT_RGBX_8888)return false;
+    if(h->width<=0 || h->height<=0 || h->width>8192 || h->height>8192)return false;
+    size_t stride=((size_t)h->width+1)&~(size_t)1;
+    size_t required=stride*(((size_t)h->height+1)&~(size_t)1)*4;
+    if((size_t)h->size<required)return false;
+    if(out_w)*out_w=h->width;
+    if(out_h)*out_h=h->height;
+    if(out_fmt)*out_fmt=h->format;
+    if(out_stride)*out_stride=stride;
+    return true;
+}
+static bool layer_can_overlay(const hwc_layer_1_t* layer) {
+    if(layer->flags & HWC_SKIP_LAYER)return false;
+    if(layer->compositionType!=HWC_FRAMEBUFFER && layer->compositionType!=HWC_OVERLAY)return false;
+    if(layer->transform!=0)return false;
+    if(layer->blending!=HWC_BLENDING_NONE && layer->blending!=HWC_BLENDING_PREMULT)return false;
+    if(layer->visibleRegionScreen.numRects>0 && !layer->visibleRegionScreen.rects)return false;
+    int bw=0,bh=0,fmt=0;size_t stride=0;
+    if(!valid_overlay_handle(layer->handle,&bw,&bh,&fmt,&stride))return false;
+    int dw=layer->displayFrame.right-layer->displayFrame.left;
+    int dh=layer->displayFrame.bottom-layer->displayFrame.top;
+    if(dw<=0 || dh<=0)return true;
+    int sw=layer->sourceCropi.right-layer->sourceCropi.left;
+    int sh=layer->sourceCropi.bottom-layer->sourceCropi.top;
+    if(sw!=dw || sh!=dh)return false;
+    if(layer->sourceCropi.left<0 || layer->sourceCropi.top<0 ||
+       layer->sourceCropi.right>bw || layer->sourceCropi.bottom>bh)return false;
+    return true;
+}
+static inline uint32_t blend_premult_px(uint32_t sp,uint32_t dp) {
+    uint32_t a=sp>>24;
+    if(a==0)return dp;
+    if(a==255)return sp;
+    uint32_t inv=255u-a;
+    uint32_t rb_d=dp&0x00ff00ffu;
+    uint32_t ga_d=(dp>>8)&0x00ff00ffu;
+    uint32_t rb_t=rb_d*inv+0x00800080u;
+    uint32_t ga_t=ga_d*inv+0x00800080u;
+    uint32_t rb_o=((rb_t+((rb_t>>8)&0x00ff00ffu))>>8)&0x00ff00ffu;
+    uint32_t ga_o=((ga_t+((ga_t>>8)&0x00ff00ffu))>>8)&0x00ff00ffu;
+    uint32_t r=(sp&0xffu)+(rb_o&0xffu); if(r>255u)r=255u;
+    uint32_t g=((sp>>8)&0xffu)+(ga_o&0xffu); if(g>255u)g=255u;
+    uint32_t b=((sp>>16)&0xffu)+((rb_o>>16)&0xffu); if(b>255u)b=255u;
+    uint32_t oa=a+((ga_o>>16)&0xffu); if(oa>255u)oa=255u;
+    return r|(g<<8)|(b<<16)|(oa<<24);
+}
+static void blit_overlay_rect(uint32_t* dst_base,int dst_w,const uint32_t* src_base,size_t src_stride,
+        int dx,int dy,int sx,int sy,int rw,int rh,bool opaque) {
+    if(opaque) {
+        for(int y=0;y<rh;y++) {
+            uint32_t* d=dst_base+(size_t)(dy+y)*dst_w+dx;
+            const uint32_t* s=src_base+(size_t)(sy+y)*src_stride+sx;
+            int x=0;
+            for(;x+1<rw;x+=2) {
+                uint64_t v;memcpy(&v,s+x,8);v|=0xff000000ff000000ULL;memcpy(d+x,&v,8);
+            }
+            for(;x<rw;x++)d[x]=s[x]|0xff000000u;
+        }
+    } else {
+        for(int y=0;y<rh;y++) {
+            uint32_t* d=dst_base+(size_t)(dy+y)*dst_w+dx;
+            const uint32_t* s=src_base+(size_t)(sy+y)*src_stride+sx;
+            for(int x=0;x<rw;x++) {
+                uint32_t sp=s[x];
+                if(sp==0)continue;
+                uint32_t a=sp>>24;
+                if(a==255u)d[x]=sp;
+                else if(a!=0u)d[x]=blend_premult_px(sp,d[x]);
+            }
+        }
+    }
+}
+static bool layer_covers_screen_opaque(const Composer* c,const hwc_layer_1_t* layer,int fmt) {
+    if(layer->blending!=HWC_BLENDING_NONE && fmt!=HAL_PIXEL_FORMAT_RGBX_8888)return false;
+    if(layer->displayFrame.left>0 || layer->displayFrame.top>0 ||
+       layer->displayFrame.right<c->width || layer->displayFrame.bottom<c->height)return false;
+    for(size_t r=0;r<layer->visibleRegionScreen.numRects;r++) {
+        const hwc_rect_t* vr=&layer->visibleRegionScreen.rects[r];
+        if(vr->left<=0 && vr->top<=0 && vr->right>=c->width && vr->bottom>=c->height)return true;
+    }
+    return false;
+}
+#endif
 static int prepare(hwc_composer_device_1_t* device,size_t count,hwc_display_contents_1_t** displays) {
     (void)device;
     if(!count || !displays || !displays[0])return 0;
-    for(size_t i=0;i<displays[0]->numHwLayers;i++)
-        if(displays[0]->hwLayers[i].compositionType!=HWC_FRAMEBUFFER_TARGET)displays[0]->hwLayers[i].compositionType=HWC_FRAMEBUFFER;
+    hwc_display_contents_1_t* list=displays[0];
+#if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
+    size_t non_target=0;
+    bool all_overlay=true;
+    for(size_t i=0;i<list->numHwLayers;i++) {
+        if(list->hwLayers[i].compositionType==HWC_FRAMEBUFFER_TARGET)continue;
+        non_target++;
+        if(non_target>POCKET_MAX_OVERLAY_LAYERS || !layer_can_overlay(&list->hwLayers[i])) {
+            all_overlay=false;break;
+        }
+    }
+    if(all_overlay && non_target>0) {
+        for(size_t i=0;i<list->numHwLayers;i++)
+            if(list->hwLayers[i].compositionType!=HWC_FRAMEBUFFER_TARGET)list->hwLayers[i].compositionType=HWC_OVERLAY;
+        return 0;
+    }
+#endif
+    for(size_t i=0;i<list->numHwLayers;i++)
+        if(list->hwLayers[i].compositionType!=HWC_FRAMEBUFFER_TARGET)list->hwLayers[i].compositionType=HWC_FRAMEBUFFER;
     return 0;
 }
 static int present(hwc_composer_device_1_t* device,size_t count,hwc_display_contents_1_t** displays) {
     Composer* c=(Composer*)device;
     if(!count || !displays || !displays[0])return 0;
     hwc_display_contents_1_t* list=displays[0];list->retireFenceFd=-1;
+#if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
+    size_t overlay_count=0;
+    bool has_fb=false;
+    for(size_t i=0;i<list->numHwLayers;i++) {
+        if(list->hwLayers[i].compositionType==HWC_OVERLAY)overlay_count++;
+        else if(list->hwLayers[i].compositionType!=HWC_FRAMEBUFFER_TARGET)has_fb=true;
+    }
+    if(overlay_count>0 && !has_fb && overlay_count<=POCKET_MAX_OVERLAY_LAYERS) {
+        bool all_complete=true;
+        for(size_t i=0;i<list->numHwLayers;i++) {
+            hwc_layer_1_t* layer=&list->hwLayers[i];
+            if(layer->acquireFenceFd>=0) {
+                struct pollfd fence={layer->acquireFenceFd,POLLIN,0};int ready;
+                do{ready=poll(&fence,1,1000);}while(ready<0 && errno==EINTR);
+                if(!(ready>0 && !(fence.revents&(POLLERR|POLLNVAL))) && layer->compositionType==HWC_OVERLAY)all_complete=false;
+                close(layer->acquireFenceFd);layer->acquireFenceFd=-1;
+            }
+            layer->releaseFenceFd=-1;
+        }
+        pthread_mutex_lock(&c->lock);bool active=c->memory && c->active;pthread_mutex_unlock(&c->lock);
+        if(!active || !all_complete)return 0;
+        const hwc_layer_1_t* layers[POCKET_MAX_OVERLAY_LAYERS];
+        void* locked[POCKET_MAX_OVERLAY_LAYERS];
+        int fmts[POCKET_MAX_OVERLAY_LAYERS];
+        size_t strides[POCKET_MAX_OVERLAY_LAYERS];
+        size_t n=0;
+        uint64_t began=nanos();
+        bool ok=true;
+        for(size_t i=0;i<list->numHwLayers;i++) {
+            hwc_layer_1_t* layer=&list->hwLayers[i];
+            if(layer->compositionType!=HWC_OVERLAY)continue;
+            int bw=0,bh=0,fmt=0;size_t stride=0;
+            if(!layer_can_overlay(layer) || !valid_overlay_handle(layer->handle,&bw,&bh,&fmt,&stride)){ok=false;break;}
+            void* pixels=NULL;
+            if(c->gralloc->lock(c->gralloc,layer->handle,GRALLOC_USAGE_SW_READ_OFTEN,0,0,bw,bh,&pixels)!=0 || !pixels){ok=false;break;}
+            layers[n]=layer;locked[n]=pixels;fmts[n]=fmt;strides[n]=stride;n++;
+        }
+        if(ok && n>0) {
+            pthread_mutex_lock(&c->lock);
+            if(c->memory && c->active) {
+                int slot=pocket_slots_back(&c->slots);
+                if(slot>=0) {
+                    uint32_t* dst=(uint32_t*)(c->memory+(size_t)slot*c->width*c->height*4);
+                    if(!layer_covers_screen_opaque(c,layers[0],fmts[0])) {
+                        size_t total=(size_t)c->width*c->height;
+                        for(size_t p=0;p<total;p++)dst[p]=0xff000000u;
+                    }
+                    for(size_t i=0;i<n;i++) {
+                        const hwc_layer_1_t* layer=layers[i];
+                        const hwc_rect_t df=layer->displayFrame;
+                        if(df.right<=df.left || df.bottom<=df.top)continue;
+                        bool opaque=(layer->blending==HWC_BLENDING_NONE || fmts[i]==HAL_PIXEL_FORMAT_RGBX_8888);
+                        for(size_t r=0;r<layer->visibleRegionScreen.numRects;r++) {
+                            const hwc_rect_t vr=layer->visibleRegionScreen.rects[r];
+                            int x0=vr.left>df.left?vr.left:df.left;if(x0<0)x0=0;
+                            int y0=vr.top>df.top?vr.top:df.top;if(y0<0)y0=0;
+                            int x1=vr.right<df.right?vr.right:df.right;if(x1>c->width)x1=c->width;
+                            int y1=vr.bottom<df.bottom?vr.bottom:df.bottom;if(y1>c->height)y1=c->height;
+                            if(x1<=x0 || y1<=y0)continue;
+                            int sx0=layer->sourceCropi.left+(x0-df.left);
+                            int sy0=layer->sourceCropi.top+(y0-df.top);
+                            blit_overlay_rect(dst,c->width,(const uint32_t*)locked[i],strides[i],
+                                x0,y0,sx0,sy0,x1-x0,y1-y0,opaque);
+                        }
+                    }
+                    c->copied_ns[slot]=nanos()-began;
+                    pocket_slots_publish(&c->slots,slot);
+                    pthread_cond_broadcast(&c->changed);
+                }
+            }
+            pthread_mutex_unlock(&c->lock);
+        }
+        for(size_t i=0;i<n;i++)c->gralloc->unlock(c->gralloc,layers[i]->handle);
+        return 0;
+    }
+#endif
     for(size_t i=0;i<list->numHwLayers;i++) {
         hwc_layer_1_t* layer=&list->hwLayers[i];bool complete=true;
         if(layer->acquireFenceFd>=0) {

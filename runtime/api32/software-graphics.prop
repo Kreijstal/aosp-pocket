@@ -6,6 +6,7 @@ ro.zygote=zygote64
 ro.apex.updatable=false
 sys.use_memfd=true
 debug.renderengine.backend=gles
+ro.surface_flinger.use_color_management=false
 ro.sf.lcd_density=160
 log.tag.HWC2On1Adapter=I
 # Stock 12L scales its service, broadcast, process-start and input-dispatch

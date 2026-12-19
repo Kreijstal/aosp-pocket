@@ -67,7 +67,7 @@
          case HAL_PIXEL_FORMAT_RGB_888:
              bytesPerPixel = 3;
              break;
-@@ -234,12 +271,10 @@
+@@ -234,16 +271,20 @@
      size_t stride = align(width, tileWidth);
      size_t size = align(height, tileHeight) * stride * bytesPerPixel + 4;
  
@@ -84,6 +84,16 @@
  
      if (err < 0) {
          return err;
+     }
++
++    private_handle_t* hnd = const_cast<private_handle_t*>(
++            reinterpret_cast<const private_handle_t*>(*pHandle));
++    hnd->width = width;
++    hnd->height = height;
++    hnd->format = format;
+ 
+     *pStride = stride;
+     return 0;
 --- a/mapper.cpp
 +++ b/mapper.cpp
 @@ -175,6 +175,46 @@
