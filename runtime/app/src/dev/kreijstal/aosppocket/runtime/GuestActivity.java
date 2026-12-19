@@ -104,9 +104,13 @@ public final class GuestActivity extends RuntimeActivity {
         if (menu!=null || isInPictureInPictureMode()) return;
         menu=new PopupMenu(this,handle);
         boolean navigation=runtime!=null && runtime.directBackend() && runtime.booted();
+        boolean transfer=runtime!=null && runtime.canTransfer();
         menu.getMenu().add("Back").setEnabled(navigation);
         menu.getMenu().add("Home").setEnabled(navigation);
         menu.getMenu().add("Recents").setEnabled(navigation);
+        menu.getMenu().add("Send clipboard to guest").setEnabled(transfer);
+        menu.getMenu().add("Copy guest clipboard").setEnabled(transfer);
+        menu.getMenu().add("Files & clipboard").setEnabled(transfer);
         menu.getMenu().add("Camera & microphone");
         menu.getMenu().add("Manager");
         menu.getMenu().add("Float").setEnabled(canFloat());
@@ -117,12 +121,48 @@ public final class GuestActivity extends RuntimeActivity {
             else if (title.equals("Camera & microphone")) {
                 leaving=true;
                 startActivity(new Intent(this, PeripheralsActivity.class));
+            } else if (title.equals("Files & clipboard")) {
+                leaving=true;
+                startActivity(new Intent(this, TransferActivity.class));
+            } else if (title.equals("Send clipboard to guest")) {
+                sendHostClipboard();
+            } else if (title.equals("Copy guest clipboard")) {
+                copyGuestClipboard();
             } else if (title.equals("Float")) enterFloating();
             else if (title.equals("Close window")) { leaving=true; reveal(false,()->finishAndRemoveTask()); }
             else if (runtime!=null) runtime.key(title.equals("Back") ? KeyEvent.KEYCODE_BACK : title.equals("Home") ? KeyEvent.KEYCODE_HOME : KeyEvent.KEYCODE_APP_SWITCH);
             return true;
         });
         menu.setOnDismissListener(p->{menu=null;immersive();}); menu.show();
+    }
+    private void sendHostClipboard() {
+        if (runtime==null || !runtime.canTransfer()) return;
+        String text=TransferActivity.readHostClipboardText(this);
+        if (text==null || text.isEmpty()) {
+            Toast.makeText(this, "Host clipboard is empty", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String guestName="Android "+runtime.androidVersion();
+        runtime.writeGuestClipboard(text, (bytes, error) -> {
+            if (isDestroyed()) return;
+            Toast.makeText(this, error!=null ? "Clipboard send failed: "+error : "Sent clipboard to "+guestName,
+                error!=null ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
+        });
+    }
+    private void copyGuestClipboard() {
+        if (runtime==null || !runtime.canTransfer()) return;
+        final String guestName="Android "+runtime.androidVersion();
+        runtime.readGuestClipboard((text, error) -> {
+            if (isDestroyed()) return;
+            if (error!=null) {
+                Toast.makeText(this, "Clipboard read failed: "+error, Toast.LENGTH_LONG).show();
+            } else if (text==null || text.isEmpty()) {
+                Toast.makeText(this, guestName+" clipboard is empty", Toast.LENGTH_SHORT).show();
+            } else {
+                TransferActivity.writeHostClipboardText(this, text);
+                Toast.makeText(this, "Copied clipboard from "+guestName, Toast.LENGTH_SHORT).show();
+            }
+        });
     }
     private void dismissControls() { if (menu!=null) menu.dismiss(); }
     private void returnToManager() {

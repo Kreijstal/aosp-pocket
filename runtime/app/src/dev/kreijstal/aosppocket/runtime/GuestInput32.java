@@ -31,7 +31,10 @@ public final class GuestInput32 implements AutoCloseable {
         LocalSocket peer=new LocalSocket();socket=peer;
         if(closed){peer.close();throw new IOException("Input closed");}
         peer.connect(new LocalSocketAddress(new File(root,"dev/socket/pocket_control32").getPath(),LocalSocketAddress.Namespace.FILESYSTEM));
-        peer.setSoTimeout(3000);in=new DataInputStream(peer.getInputStream());out=new DataOutputStream(peer.getOutputStream());
+        peer.setSoTimeout(3000);in=new DataInputStream(peer.getInputStream());
+        // Fit a full touch packet (28-byte header and up to ten pointers)
+        // in one socket write. submit() flushes before reading the reply.
+        out=new DataOutputStream(new BufferedOutputStream(peer.getOutputStream(),28+10*12));
         if(in.readInt()!=0x504b4932 || in.readInt()!=width || in.readInt()!=height)throw new IOException("Input geometry mismatch");
         try(ParcelFileDescriptor lifetime=ParcelFileDescriptor.open(new File("/proc/self/stat"),ParcelFileDescriptor.MODE_READ_ONLY)) {
             peer.setFileDescriptorsForSend(new FileDescriptor[]{lifetime.getFileDescriptor()});

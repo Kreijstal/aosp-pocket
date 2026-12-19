@@ -49,6 +49,84 @@ public final class GuestService extends Service {
     private long adminGeneration;
     private final java.util.Set<FrameListener> visibleDisplays = new java.util.LinkedHashSet<>();
     private FrameListener displayOwner;
+    private final java.util.concurrent.ExecutorService transfers =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "PocketTransfer"));
+    interface TransferCallback<T> {
+        void onResult(T value, String error);
+    }
+    boolean canTransfer() { return directBackend() && booted && !stopping && running(); }
+    String transferUnavailableReason() {
+        if (!directBackend()) return "File and clipboard transfer requires Android 9, 10, or 12L.";
+        if (!booted || !running() || stopping) return "Start Android before transferring files or clipboard.";
+        return null;
+    }
+    private <T> void runTransfer(java.util.concurrent.Callable<T> work, TransferCallback<T> callback) {
+        String unavailable = transferUnavailableReason();
+        if (unavailable != null) {
+            main.post(() -> callback.onResult(null, unavailable));
+            return;
+        }
+        try {
+            transfers.execute(() -> {
+                if (destroyed) return;
+                try {
+                    T result = work.call();
+                    main.post(() -> callback.onResult(result, null));
+                } catch (Exception error) {
+                    String detail = error.getMessage();
+                    if (detail == null || detail.trim().isEmpty()) detail = error.getClass().getSimpleName();
+                    final String messageText = detail;
+                    Log.w("PocketTransfer", "Transfer failed: " + messageText, error);
+                    main.post(() -> callback.onResult(null, messageText));
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            main.post(() -> callback.onResult(null, "Guest service is stopping"));
+        }
+    }
+    void listGuestFiles(String dir, TransferCallback<java.util.List<GuestTransfer.Entry>> callback) {
+        final int targetSdk = sdk;
+        final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
+        runTransfer(() -> GuestTransfer.listDirectory(root, targetSdk, dir), callback);
+    }
+    void sendFileToGuest(Uri sourceUri, String targetDir, String displayName, long totalBytes,
+            GuestTransfer.Progress progress, TransferCallback<String> callback) {
+        final int targetSdk = sdk;
+        final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
+        final long[] lastPost = {0};
+        GuestTransfer.Progress mainProgress = progress == null ? null : (done, total) -> {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastPost[0] >= 120 || (total > 0 && done >= total)) {
+                lastPost[0] = now;
+                main.post(() -> progress.onProgress(done, total));
+            }
+        };
+        runTransfer(() -> GuestTransfer.sendFile(this, root, targetSdk, sourceUri, targetDir, displayName, totalBytes, mainProgress), callback);
+    }
+    void pullFileFromGuest(String guestPath, Uri destUri, long totalBytes,
+            GuestTransfer.Progress progress, TransferCallback<Long> callback) {
+        final int targetSdk = sdk;
+        final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
+        final long[] lastPost = {0};
+        GuestTransfer.Progress mainProgress = progress == null ? null : (done, total) -> {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastPost[0] >= 120 || (total > 0 && done >= total)) {
+                lastPost[0] = now;
+                main.post(() -> progress.onProgress(done, total));
+            }
+        };
+        runTransfer(() -> GuestTransfer.pullFile(this, root, targetSdk, guestPath, destUri, totalBytes, mainProgress), callback);
+    }
+    void readGuestClipboard(TransferCallback<String> callback) {
+        final int targetSdk = sdk;
+        final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
+        runTransfer(() -> GuestTransfer.getGuestClipboard(this, root, targetSdk), callback);
+    }
+    void writeGuestClipboard(String text, TransferCallback<Integer> callback) {
+        final int targetSdk = sdk;
+        final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
+        runTransfer(() -> GuestTransfer.setGuestClipboard(this, root, targetSdk, text), callback);
+    }
     boolean directBackend() { return sdk == 28 || sdk == 29 || sdk == 32; }
     String androidVersion() { return sdk==32?"12L":sdk==29?"10":sdk==28?"9":"7.1.1"; }
     boolean adminEnabled() { return admin != null; }
@@ -525,6 +603,7 @@ public final class GuestService extends Service {
     }
     @Override public void onDestroy() {
         destroyed = true;
+        transfers.shutdownNow();
         adminGeneration++;
         if(admin!=null){admin.close();admin=null;}
         visibleDisplays.clear();

@@ -87,6 +87,12 @@ struct Presenter {
         }
         const char* name=reinterpret_cast<const char*>(glGetString(GL_RENDERER));renderer=name?name:"unknown";
         name=reinterpret_cast<const char*>(glGetString(GL_VENDOR));vendor=name?name:"unknown";
+        // Guest frames are already RGBA. SwiftShader would upload and draw
+        // the same pixels in software before posting them to the window.
+        if(renderer.find("SwiftShader")!=std::string::npos) {
+            reason="SwiftShader host uses direct surface copies";
+            return false;
+        }
         clientBuffer=reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(eglGetProcAddress("eglGetNativeClientBufferANDROID"));
         createImage=reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
         destroyImage=reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));

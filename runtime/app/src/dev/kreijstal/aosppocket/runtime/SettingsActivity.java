@@ -148,6 +148,10 @@ public final class SettingsActivity extends RuntimeActivity {
         peripherals.setText("Host peripherals");
         peripherals.setOnClickListener(v -> startActivity(new Intent(this, PeripheralsActivity.class)));
         layout.addView(peripherals, new LinearLayout.LayoutParams(-1, dp(44)));
+        Button transfer = new Button(this);
+        transfer.setText("Files & clipboard");
+        transfer.setOnClickListener(v -> startActivity(new Intent(this, TransferActivity.class)));
+        layout.addView(transfer, new LinearLayout.LayoutParams(-1, dp(44)));
         LinearLayout open = new LinearLayout(this);
         apk = button("Install APK", open, v -> chooseApk());
         button("Android page", open, v -> androidPage());

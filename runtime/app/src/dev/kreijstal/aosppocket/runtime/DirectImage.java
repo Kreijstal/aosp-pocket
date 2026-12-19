@@ -187,7 +187,19 @@ final class DirectImage {
             if(!entry.delete())throw new IOException("Cannot reset guest property area");
         File console=new File(root,"pocket-console");Files.deleteIfExists(console.toPath());
         Os.symlink("logs/manager-init.log",console.getPath());
-        NativeLoader.prepare(root);
+        // An APK may supply a loader update for one exact installed image.
+        // Leave other images on their own interpreter.
+        InputStream loader=null;
+        if(sdk==32) {
+            File id=new File(root,".pocket-image-id");
+            if(id.isFile() && id.length()<=128) {
+                String digest=new String(Files.readAllBytes(id.toPath()),"US-ASCII").trim();
+                if(digest.matches("[0-9a-f]{64}"))try {
+                    loader=context.getAssets().open("loaders/"+digest);
+                }catch(FileNotFoundException absent){ /* Use the image loader. */ }
+            }
+        }
+        try(InputStream replacement=loader){NativeLoader.prepare(root,replacement);}
         String interpreter=new File(root,"system/bin/pocket-loader").getPath();
         prepareExecutables(new File(root,"system/bin"),interpreter);
         prepareExecutables(new File(root,"vendor/bin"),interpreter);

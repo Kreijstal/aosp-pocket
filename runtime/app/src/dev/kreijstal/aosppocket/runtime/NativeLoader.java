@@ -7,9 +7,21 @@ import java.util.Arrays;
 
 /** Prepare our ELF interpreter; never modifies Bionic or the stock linker. */
 final class NativeLoader {
-    static void prepare(File root)throws Exception {
+    static void prepare(File root)throws Exception {prepare(root,null);}
+    static void prepare(File root,InputStream replacement)throws Exception {
         File file=new File(root,"system/bin/pocket-loader");
-        byte[] bytes=Files.readAllBytes(file.toPath());byte[] magic="PCKELF01".getBytes("US-ASCII");
+        byte[] bytes;
+        if(replacement==null)bytes=Files.readAllBytes(file.toPath());
+        else {
+            ByteArrayOutputStream data=new ByteArrayOutputStream();
+            byte[] buffer=new byte[16384];
+            for(int n;(n=replacement.read(buffer))!=-1;) {
+                if(data.size()+n>4*1024*1024)throw new IOException("Oversized native loader");
+                data.write(buffer,0,n);
+            }
+            bytes=data.toByteArray();
+        }
+        byte[] magic="PCKELF01".getBytes("US-ASCII");
         int record=-1;
         for(int i=0;i+3080<=bytes.length;i++) {
             boolean match=true;for(int j=0;j<magic.length;j++)if(bytes[i+j]!=magic[j]){match=false;break;}

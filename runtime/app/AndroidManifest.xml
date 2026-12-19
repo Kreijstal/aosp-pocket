@@ -22,6 +22,7 @@
         <activity android:name=".AppImportActivity" android:exported="false" android:label="Install apps"
             android:screenOrientation="1" />
         <activity android:name=".PeripheralsActivity" android:exported="false" android:label="Host peripherals" />
+        <activity android:name=".TransferActivity" android:exported="false" android:label="Files &amp; clipboard" />
         <activity android:name=".SettingsActivity" android:exported="false" android:label="Settings"
             android:configChanges="7552" android:screenOrientation="1" />
         <activity android:name=".MainActivity" android:exported="true"
