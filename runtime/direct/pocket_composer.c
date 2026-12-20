@@ -24,6 +24,7 @@
 #if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
 typedef struct private_handle_t private_handle_t;
 #include "gralloc_priv.h"
+#include "../api32/gralloc_layout.h"
 #endif
 
 typedef struct {
@@ -133,16 +134,17 @@ static void* server(void* opaque) {
 }
 #if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
 #define POCKET_MAX_OVERLAY_LAYERS 32
-static bool valid_overlay_handle(const native_handle_t* handle,int* out_w,int* out_h,int* out_fmt,size_t* out_stride) {
+static bool valid_color_handle(const native_handle_t* handle,int* out_w,int* out_h,int* out_fmt,size_t* out_stride) {
     if(!handle)return false;
     const struct private_handle_t* h=(const struct private_handle_t*)handle;
     if(handle->version!=(int)sizeof(native_handle_t) || handle->numFds!=1 || handle->numInts<0 ||
        (size_t)handle->numInts!=(sizeof(*h)-sizeof(native_handle_t))/sizeof(int)-1 ||
-       h->magic!=0x3141592 || h->flags || h->offset || h->size<0)return false;
+       h->magic!=0x3141592 || (h->flags!=0 && h->flags!=POCKET_GRALLOC_DMABUF) ||
+       h->offset || h->size<0)return false;
     if(h->format!=HAL_PIXEL_FORMAT_RGBA_8888 && h->format!=HAL_PIXEL_FORMAT_RGBX_8888)return false;
     if(h->width<=0 || h->height<=0 || h->width>8192 || h->height>8192)return false;
-    size_t stride=((size_t)h->width+1)&~(size_t)1;
-    size_t required=stride*(((size_t)h->height+1)&~(size_t)1)*4;
+    size_t stride=pocket_color_stride(h->width,h->flags);
+    size_t required=stride*pocket_color_rows(h->height,h->flags)*4;
     if((size_t)h->size<required)return false;
     if(out_w)*out_w=h->width;
     if(out_h)*out_h=h->height;
@@ -157,7 +159,7 @@ static bool layer_can_overlay(const hwc_layer_1_t* layer) {
     if(layer->blending!=HWC_BLENDING_NONE && layer->blending!=HWC_BLENDING_PREMULT)return false;
     if(layer->visibleRegionScreen.numRects>0 && !layer->visibleRegionScreen.rects)return false;
     int bw=0,bh=0,fmt=0;size_t stride=0;
-    if(!valid_overlay_handle(layer->handle,&bw,&bh,&fmt,&stride))return false;
+    if(!valid_color_handle(layer->handle,&bw,&bh,&fmt,&stride))return false;
     int dw=layer->displayFrame.right-layer->displayFrame.left;
     int dh=layer->displayFrame.bottom-layer->displayFrame.top;
     if(dw<=0 || dh<=0)return true;
@@ -282,7 +284,7 @@ static int present(hwc_composer_device_1_t* device,size_t count,hwc_display_cont
             hwc_layer_1_t* layer=&list->hwLayers[i];
             if(layer->compositionType!=HWC_OVERLAY)continue;
             int bw=0,bh=0,fmt=0;size_t stride=0;
-            if(!layer_can_overlay(layer) || !valid_overlay_handle(layer->handle,&bw,&bh,&fmt,&stride)){ok=false;break;}
+            if(!layer_can_overlay(layer) || !valid_color_handle(layer->handle,&bw,&bh,&fmt,&stride)){ok=false;break;}
             void* pixels=NULL;
             if(c->gralloc->lock(c->gralloc,layer->handle,GRALLOC_USAGE_SW_READ_OFTEN,0,0,bw,bh,&pixels)!=0 || !pixels){ok=false;break;}
             layers[n]=layer;locked[n]=pixels;fmts[n]=fmt;strides[n]=stride;n++;
@@ -337,17 +339,16 @@ static int present(hwc_composer_device_1_t* device,size_t count,hwc_display_cont
         if(!complete || layer->compositionType!=HWC_FRAMEBUFFER_TARGET || !layer->handle)continue;
         pthread_mutex_lock(&c->lock);bool active=c->memory && c->active;pthread_mutex_unlock(&c->lock);
         if(!active)continue;
-        // Pinned software gralloc: one FD, magic 0x3141592, even pixel stride,
-        // linear RGBA/RGBX client target. Validate before touching its pixels.
+        // Client targets and overlays must agree on the allocation's row pitch.
         const native_handle_t* handle=layer->handle;
+#if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
+        size_t stride;
+        int width,height;
+        if(!valid_color_handle(handle,&width,&height,NULL,&stride) ||
+           width!=c->width || height!=c->height)continue;
+#else
         size_t stride=((size_t)c->width+1)&~(size_t)1;
         size_t required=stride*(((size_t)c->height+1)&~(size_t)1)*4;
-#if defined(POCKET_GUEST_API) && POCKET_GUEST_API == 32
-        const struct private_handle_t* h=(const struct private_handle_t*)handle;
-        if(handle->version!=(int)sizeof(native_handle_t) || handle->numFds!=1 || handle->numInts<0 ||
-           (size_t)handle->numInts!=(sizeof(*h)-sizeof(native_handle_t))/sizeof(int)-1 ||
-           h->magic!=0x3141592 || h->flags || h->offset || h->size<0 || (size_t)h->size<required)continue;
-#else
         if(handle->numFds!=1 || handle->numInts<4 || handle->data[1]!=0x3141592 || handle->data[3]<0 || (size_t)handle->data[3]<required)continue;
 #endif
         uint64_t began=nanos();void* pixels=NULL;

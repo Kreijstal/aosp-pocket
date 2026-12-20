@@ -73,6 +73,7 @@ def main():
     p.add_argument('--installd-in-core',action='store_true',help='Build and select the complete pinned installd in the UID-0 core')
     p.add_argument('--mediaprovider-dir',type=Path,help='Use the verified source-built private-view MediaProvider package receipt')
     p.add_argument('--launcher-dir',type=Path,help='Use the verified original-certificate Launcher null-result backport')
+    p.add_argument('--turnip-dir',type=Path,help='Include the optional API 32 Adreno bundle built by build_api32_turnip.py')
     args=p.parse_args();source=args.fixture_root.resolve();out=args.out.resolve()
     if args.mediaprovider_dir and not args.external_volume:p.error('The private provider view requires --external-volume')
     url=urllib.parse.urlsplit(args.url)
@@ -230,6 +231,9 @@ exec /system/bin/pocket-app-process-api32 -Xnorelocate -Xnoimage-dex2oat -Ximage
             files[name]=path
     for name in ['.pocket-readonly-system','bootstrap-linkerconfig']:files[name]=source/name
     files.update(generated)
+    if args.turnip_dir:
+        from build_api32_turnip import load_bundle
+        files.update(load_bundle(args.turnip_dir,files))
     target=out/('pocket-api32-arm64-'+args.version+'.zip');entries={}
     with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED,compresslevel=1) as archive:
         for name,item in sorted(files.items()):
@@ -257,6 +261,7 @@ exec /system/bin/pocket-app-process-api32 -Xnorelocate -Xnoimage-dex2oat -Ximage
         'freshImageBootVerified':False,'rendererWorkerScheduling':False,'rootlessExternalVolumeSelected':args.external_volume,
         'mediaProviderNativePackage':provider,'launcherNullRecentsPackage':launcher,'networkSourceBuild':network_info,'cryptoSourceBuild':crypto_info,
         'nativeCoreSourceBuild':core_info,
+        **({'turnip':json.loads((args.turnip_dir/'turnip.json').read_text())} if args.turnip_dir else {}),
         'codecTimeoutPolicy':codec_policy,
         'audioTimecheckSourceBuild':json.loads((out/'audio-timecheck/build.json').read_text()),
         'loaderSourceBuild':json.loads((out/'loader-build.json').read_text()),

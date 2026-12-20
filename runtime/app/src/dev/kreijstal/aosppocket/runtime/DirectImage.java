@@ -269,10 +269,54 @@ final class DirectImage {
             if(fbe)content=property(content,"ro.crypto.type","file");
             content=AttestationPreload32.projectBootProperties(root,content);
             content=GuestProperties.apply(context,root,content);
+            boolean requested=turnipRequested(context);
+            if(requested && turnipAvailable(root)) {
+                progress.phase("Checking Adreno graphics");
+                boolean passed=checkTurnip(root,android.os.Process.myPid());
+                if(!passed)progress.phase("Adreno check failed, using SwiftShader");
+                content=graphicsProfile(content,passed);
+            } else if(Arrays.asList(content.split("\n")).contains("ro.hardware.gralloc=turnip")) {
+                // The profile is reused across boots. Undo a previous selection
+                // even if the image or host has since lost GPU support.
+                content=graphicsProfile(content,false);
+            }
             Files.write(next.toPath(),geometry.properties(content,refreshHz).getBytes("UTF-8"));
             Files.move(next.toPath(),profile.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         }
         return root;
+    }
+    static boolean turnipRequested(Context context) {
+        return context.getSharedPreferences("guest-display",Context.MODE_PRIVATE).getBoolean("turnip32",false);
+    }
+    static boolean turnipAvailable(File root) {
+        return new File(root,"system/bin/pocket-turnip-check").isFile() && new File("/dev/kgsl-3d0").canRead();
+    }
+    static String graphicsProfile(String content,boolean turnip) {
+        content=property(content,"ro.hardware.gralloc",turnip?"turnip":"pocket");
+        return property(content,"ro.hardware.egl",turnip?"mesa":"swiftshader");
+    }
+    // Run in a separate guest process before init publishes read-only
+    // properties. A crash, timeout or wrong pixels must leave both drivers
+    // on the software profile for this boot.
+    static boolean checkTurnip(File root,int parentPid) throws InterruptedException {
+        try {
+            List<String> argv=Arrays.asList("/system/bin/pocket-turnip-check","/vendor/lib64/hw/gralloc.turnip.so");
+            ProcessBuilder builder=new ProcessBuilder(SyscallBackend.command(root,"/",argv)).directory(root);
+            builder.environment().clear();
+            builder.environment().putAll(SyscallBackend.environment(root,parentPid,32));
+            builder.environment().put("LD_LIBRARY_PATH","/vendor/lib64/egl:/vendor/lib64:/system/lib64");
+            builder.redirectInput(new File("/dev/null")).redirectErrorStream(true);
+            builder.redirectOutput(new File(root,"logs/turnip-check.log"));
+            Process process=builder.start();
+            try {
+                return process.waitFor(8,java.util.concurrent.TimeUnit.SECONDS) && process.exitValue()==0;
+            } finally {
+                if(process.isAlive())process.destroyForcibly();
+            }
+        } catch(IOException error) {
+            android.util.Log.w("PocketRuntime","Cannot check Turnip, using SwiftShader",error);
+            return false;
+        }
     }
     static void prepareDataPath(File root,int sdk)throws IOException {
         File data=new File(root,"data");

@@ -8,7 +8,7 @@ MANAGER_VERSION_NAME ?= 0.76
 MANAGER_GUEST_JAVA := $(BOOT_GUEST_JAVA) runtime/direct/GuestControl.java runtime/direct/HostDevices.java runtime/direct/HostNetwork.java runtime/app/src/dev/kreijstal/aosppocket/bridge/HostWire.java runtime/app/src/dev/kreijstal/aosppocket/bridge/DisplayGeometry.java
 .PHONY: manager-verify
 .PHONY: check-admin
-.PHONY: check-direct-image-links
+.PHONY: check-direct-image-links check-turnip-profile
 .PHONY: check-runtime-log
 check-runtime-log:
 	mkdir -p out/runtime-log-tests
@@ -19,6 +19,11 @@ check-direct-image-links: out/runtime/classes.dex
 	mkdir -p out/direct-image-tests
 	javac --release 8 -cp $(ANDROID_JAR):out/runtime/classes -d out/direct-image-tests runtime/tests/DirectImageLinksFixture.java
 	java -cp $(ANDROID_JAR):out/runtime/classes:out/direct-image-tests dev.kreijstal.aosppocket.runtime.DirectImageLinksFixture
+
+check-turnip-profile: out/runtime/classes.dex
+	mkdir -p out/direct-image-tests
+	javac --release 8 -cp $(ANDROID_JAR):out/runtime/classes -d out/direct-image-tests runtime/tests/TurnipProfileTest.java
+	java -cp $(ANDROID_JAR):out/runtime/classes:out/direct-image-tests dev.kreijstal.aosppocket.runtime.TurnipProfileTest
 
 check-admin:
 	mkdir -p out/admin-tests

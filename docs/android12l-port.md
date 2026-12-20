@@ -339,6 +339,11 @@ SurfaceFlinger at `SurfaceControl.nativeGetCompositionDataspaces`; the normal
 Android watchdog subsequently killed system_server. This is startup evidence,
 not a completed framework boot.
 
+## Experimental Adreno graphics
+
+The [Turnip build and test guide](api32-turnip.md) covers the optional
+Android 12L guest GLES path, Manager selection and SwiftShader recovery.
+
 ## Software graphics implementation
 
 `tools/build_api32_graphics.py` builds SwiftShader's OpenGL ES backend from the

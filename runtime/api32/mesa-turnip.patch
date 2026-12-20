@@ -1,0 +1,118 @@
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -82,6 +82,10 @@
+    };
+    struct dri_image *img = NULL;
+ 
++   if (!buf->handle || buf->handle->numFds != 1 || buf->width <= 0 ||
++       buf->height <= 0 || buf->stride < buf->width)
++      return NULL;
++
+    if (u_gralloc_get_buffer_basic_info(dri2_dpy->gralloc, &gr_handle,
+                                        &buf_info))
+       return NULL;
+@@ -1178,7 +1182,7 @@
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    const char *err;
+ 
+-   dri2_dpy->gralloc = u_gralloc_create(U_GRALLOC_TYPE_AUTO);
++   dri2_dpy->gralloc = u_gralloc_create(U_GRALLOC_TYPE_FALLBACK);
+    if (dri2_dpy->gralloc == NULL) {
+       err = "DRI2: failed to get gralloc";
+       goto cleanup;
+@@ -1186,8 +1190,15 @@
+ 
+    bool force_pure_swrast = debug_get_bool_option("MESA_ANDROID_NO_KMS_SWRAST", false);
+ 
+-   if (!force_pure_swrast)
+-      device_opened = droid_open_device(disp, disp->Options.ForceSoftware);
++   /* Pocket gralloc supplies linear DMA-BUFs. Keep Android's native
++    * window and fence handling, without DRM or a Vulkan swapchain. */
++   if (!force_pure_swrast && !disp->Options.ForceSoftware) {
++      dri2_dpy->driver_name = strdup("zink");
++      dri2_dpy->loader_extensions = droid_image_loader_extensions;
++      device_opened = dri2_dpy->driver_name && dri2_create_screen(disp);
++   } else if (!force_pure_swrast) {
++      device_opened = droid_open_device(disp, true);
++   }
+ 
+    if ((!device_opened && disp->Options.ForceSoftware) ||
+        force_pure_swrast) {
+@@ -1212,7 +1223,7 @@
+ 
+    dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+ 
+-   if (!dri2_dpy->pure_swrast && !dri2_setup_device(disp, false)) {
++   if (dri2_dpy->fd_render_gpu >= 0 && !dri2_setup_device(disp, false)) {
+       err = "DRI2: failed to setup EGLDevice";
+       goto cleanup;
+    }
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -1693,6 +1693,16 @@
+ 
+    screen->can_share_buffer = true;
+ 
++#if DETECT_OS_ANDROID && defined(HAVE_ZINK)
++   /* Use Android's DRI image loader for window buffers. KGSL has no
++    * DRM render node, so let Zink enumerate its Vulkan device directly. */
++   if (screen->fd == -1) {
++      if (!pipe_loader_vk_probe_dri(&screen->dev))
++         return NULL;
++      return pipe_loader_create_screen(screen->dev, driver_name_is_inferred);
++   }
++#endif
++
+ #ifdef HAVE_LIBDRM
+    if (pipe_loader_drm_probe_fd(&screen->dev, screen->fd, false))
+       pscreen = pipe_loader_create_screen(screen->dev, driver_name_is_inferred);
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -73,7 +73,7 @@
+ #if DETECT_OS_APPLE
+ #define VK_LIBNAME "libvulkan.1.dylib"
+ #elif DETECT_OS_ANDROID
+-#define VK_LIBNAME "libvulkan.so"
++#define VK_LIBNAME "libvulkan_freedreno.so"
+ #else
+ #define VK_LIBNAME "libvulkan.so.1"
+ #endif
+@@ -3274,10 +3274,11 @@
+       goto fail;
+    }
+ 
+-   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+-   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
+-   if (!screen->vk_GetInstanceProcAddr ||
+-       !screen->vk_GetDeviceProcAddr) {
++   /* This Android build ships with its own KGSL ICD. Leave the platform
++    * Vulkan loader and its dispatchable handles alone. */
++   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)
++      util_dl_get_proc_address(screen->loader_lib, "vk_icdGetInstanceProcAddr");
++   if (!screen->vk_GetInstanceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+          mesa_loge("ZINK: failed to get proc address");
+       goto fail;
+@@ -3324,6 +3325,11 @@
+                                                       screen->vk_GetInstanceProcAddr,
+                                                       screen->instance);
+ 
++   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)
++      screen->vk_GetInstanceProcAddr(screen->instance, "vkGetDeviceProcAddr");
++   if (!screen->vk_GetDeviceProcAddr)
++      goto fail;
++
+    zink_verify_instance_extensions(screen);
+ 
+    if (screen->instance_info->have_EXT_debug_utils &&
+--- a/src/vulkan/vulkan-android.sym
++++ b/src/vulkan/vulkan-android.sym
+@@ -4,6 +4,8 @@
+ 		# as HAL_MODULE_INFO_SYM (which is just a #define for HMI) and it's an
+ 		# instance of struct hwvulkan_module_t.
+ 		HMI;
++		# Private loader entry point for Pocket's Zink.
++		vk_icdGetInstanceProcAddr;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.

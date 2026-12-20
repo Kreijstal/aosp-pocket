@@ -257,9 +257,19 @@ final class DirectSession implements AutoCloseable {
     }
     private final class FrameReport {
         final long presenter;final int fps,bytes;
+        final String guestEgl;
         long sequence,received,presented,attempts,intervalFrames,captureTotal,presentTotal,maxCapture;
         long measuredAt=SystemClock.elapsedRealtimeNanos();
-        FrameReport(long presenter,int fps,int bytes){this.presenter=presenter;this.fps=fps;this.bytes=bytes;}
+        FrameReport(long presenter,int fps,int bytes){
+            this.presenter=presenter;this.fps=fps;this.bytes=bytes;
+            String egl=sdk==32?"unknown":"swiftshader";
+            if(sdk==32)try(BufferedReader reader=new BufferedReader(new FileReader(new File(root,"system/etc/pocket-profile.prop")))){
+                String line;
+                while((line=reader.readLine())!=null)
+                    if(line.startsWith("ro.hardware.egl="))egl=line.substring("ro.hardware.egl=".length());
+            }catch(IOException ignored){}
+            guestEgl=egl;
+        }
         void resume(){measuredAt=SystemClock.elapsedRealtimeNanos();intervalFrames=0;}
         void record(long version,long copy,long duration,boolean shown) {
             sequence=version;received++;captureTotal+=copy;maxCapture=Math.max(maxCapture,copy);redraw(duration,shown);
@@ -273,6 +283,7 @@ final class DirectSession implements AutoCloseable {
                 .put("transport","composer-rgba").put("backing","anonymous").put("codec","none")
                 .put("pixel_bytes_over_socket",0).put("target_fps",fps).put("screenshot_calls",0)
                 .put("presenter",gpu[0]).put("host_gl_renderer",gpu[1]).put("host_gl_vendor",gpu[2]).put("gpu_fallback_reason",gpu[3])
+                .put("guest_egl",guestEgl)
                 .put("gpu_buffers",gpu[0].equals("ahardwarebuffer-egl")?2:0)
                 .put("width",geometry.width).put("height",geometry.height)
                 .put("shared_bytes",(long)dev.kreijstal.aosppocket.bridge.SharedFrames.SLOT_COUNT*bytes)

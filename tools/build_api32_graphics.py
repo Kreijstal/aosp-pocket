@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Build software graphics from the pinned Android 12L platform sources."""
+"""Build graphics HALs and SwiftShader from the pinned Android 12L platform sources."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ from prepare_api32 import ROOT, CACHE, prepare, prepare_sources, prepare_hidl
 from build_api32_renderer_policy import build_renderer_policy
 
 
-def build_hal(ndk):
+def build_hal(ndk, *, turnip=False):
     prepare_sources(['libhardware','libcxx','system-core','system-logging','frameworks-native',
                      'hardware-interfaces','libhidl','libhwbinder','libfmq','libbase'])
     reference=prepare();out=CACHE/'graphics';out.mkdir(exist_ok=True)
@@ -63,9 +63,14 @@ def build_hal(ndk):
         '-Wl,-rpath-link,'+str(libs),'-Wl,-rpath-link,'+str(bionic),
         '-Wl,--as-needed','-lcutils','-llog','-lc++','-lm',
         '-Wl,--no-undefined','-Wl,-z,max-page-size=16384']
-    subprocess.run(common+['-Wno-unused-function','-Wno-missing-field-initializers','-fPIC','-shared']+
-        [str(gralloc/name) for name in ['gralloc.cpp','mapper.cpp','framebuffer.cpp']]+gralloc_link+
-        ['-o',str(out/'gralloc.pocket.so')],check=True)
+    gralloc_command=common+['-Wno-unused-function','-Wno-missing-field-initializers','-fPIC','-shared']+[
+        str(gralloc/name) for name in ['gralloc.cpp','mapper.cpp','framebuffer.cpp']]+gralloc_link
+    subprocess.run(gralloc_command+['-o',str(out/'gralloc.pocket.so')],check=True)
+    if turnip:
+        subprocess.run(['patch','--batch','--fuzz=0','-p1','-i',str(ROOT/'runtime/api32/gralloc-turnip.patch')],
+                       cwd=gralloc,check=True)
+        subprocess.run(gralloc_command+['-I'+str(ROOT/'runtime/api32'),
+            '-ldmabufheap','-o',str(out/'gralloc.turnip.so')],check=True)
     cc=[str(llvm/'aarch64-linux-android32-clang'),'-std=c11','-O2','-Wall','-Wextra','-Werror',
         '-DPOCKET_GUEST_API=32','-Wno-deprecated-declarations']+['-I'+str(p) for p in includes]
     subprocess.run(cc+['-I'+str(gralloc),'-fPIC','-shared',
@@ -132,10 +137,11 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ndk',type=Path,required=True)
     parser.add_argument('--jobs',type=int,default=12)
+    parser.add_argument('--turnip',action='store_true',help='Also build the experimental KGSL DMA-BUF gralloc')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--hal-only',action='store_true')
     mode.add_argument('--swiftshader-only',action='store_true')
     args=parser.parse_args()
     if args.jobs<1:parser.error('--jobs must be positive')
     if not args.hal_only:build_swiftshader(args.ndk.resolve(),args.jobs)
-    if not args.swiftshader_only:build_hal(args.ndk.resolve())
+    if not args.swiftshader_only:build_hal(args.ndk.resolve(),turnip=args.turnip)

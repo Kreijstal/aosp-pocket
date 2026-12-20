@@ -16,6 +16,7 @@ import dev.kreijstal.aosppocket.bridge.AndroidVersions;
 public final class SettingsActivity extends RuntimeActivity {
     private Button install, start, stop, apk, lastApp;
     private Spinner version, attestation, displayScale;
+    private CheckBox turnip;
     private final List<Integer> versionSdks=new ArrayList<>();
     private TextView performance;
     private TextView adminStatus;
@@ -23,6 +24,7 @@ public final class SettingsActivity extends RuntimeActivity {
     private Button teesimConfig, guestPropsButton;
     private Button adminToggle,adminCopy,adminRevoke;
     private String performanceReport;
+    private int performanceSdk;
     private boolean updating;
     private android.net.Uri pendingImport, pendingApk;
     private String pendingHostPackage;
@@ -122,7 +124,7 @@ public final class SettingsActivity extends RuntimeActivity {
         });
         layout.addView(version);
         TextView scaleHeading = new TextView(this);
-        scaleHeading.setText("Display resolution (SwiftShader speed)");
+        scaleHeading.setText("Display resolution");
         scaleHeading.setTextSize(15);
         layout.addView(scaleHeading);
         displayScale = new Spinner(this);
@@ -138,6 +140,13 @@ public final class SettingsActivity extends RuntimeActivity {
             @Override public void onNothingSelected(AdapterView<?> parent) { }
         });
         layout.addView(displayScale);
+        turnip = new CheckBox(this);
+        turnip.setText("Adreno GPU acceleration (experimental, Android 12L)");
+        turnip.setOnCheckedChangeListener((button, checked) -> {
+            if (updating || runtime == null) return;
+            getSharedPreferences("guest-display", MODE_PRIVATE).edit().putBoolean("turnip32", checked).apply();
+        });
+        layout.addView(turnip);
         LinearLayout controls = new LinearLayout(this);
         install = button("Import guest", controls, v -> importGuest());
         start = button("Start", controls, v -> requestStart());
@@ -202,14 +211,16 @@ public final class SettingsActivity extends RuntimeActivity {
     private void readPerformance() {
         if(performance==null)return;
         try {
-            performanceReport=new String(java.nio.file.Files.readAllBytes(new java.io.File(DirectImage.root(this,runtime!=null && runtime.directBackend()?runtime.selectedSdk():28),"logs/display-performance.json").toPath()),"UTF-8");
+            performanceSdk=runtime!=null && runtime.directBackend()?runtime.selectedSdk():28;
+            performanceReport=new String(java.nio.file.Files.readAllBytes(new File(DirectImage.root(this,performanceSdk),"logs/display-performance.json").toPath()),"UTF-8");
             org.json.JSONObject report=new org.json.JSONObject(performanceReport);
             performance.setText(String.format(java.util.Locale.ROOT,
-                "Last visible display sample: %.1f FPS · %d × %d\nCompositor copy: %.1f ms · Present: %.1f ms\nPresenter: %s\nHost renderer: %s\nGuest rendering: SwiftShader",
+                "Last visible display sample: %.1f FPS · %d × %d\nCompositor copy: %.1f ms · Present: %.1f ms\nPresenter: %s\nHost renderer: %s\nGuest EGL profile: %s",
                 report.getDouble("interval_fps"),report.getInt("width"),report.getInt("height"),
                 report.getDouble("mean_capture_ms"),report.getDouble("mean_present_ms"),
-                report.optString("presenter","unknown"),report.optString("host_gl_renderer","unknown")));
-        } catch(Exception unavailable) {performanceReport=null;performance.setText("Display timing appears after Android 9 has been visible for a few seconds.");}
+                report.optString("presenter","unknown"),report.optString("host_gl_renderer","unknown"),
+                report.optString("guest_egl","unknown")));
+        } catch(Exception unavailable) {performanceReport=null;performance.setText("Display timing appears after Android has been visible for a few seconds.");}
     }
     @Override public void onGuestChanged() {
         super.onGuestChanged();
@@ -232,6 +243,7 @@ public final class SettingsActivity extends RuntimeActivity {
             androidPage();
         }
         boolean ready = runtime != null;
+        if (ready && performanceSdk != (runtime.directBackend() ? runtime.selectedSdk() : 28)) readPerformance();
         if(adminToggle!=null){
             boolean enabled=ready && runtime.adminEnabled();
             adminStatus.setText(ready?runtime.adminStatus():"Connecting…");
@@ -241,6 +253,10 @@ public final class SettingsActivity extends RuntimeActivity {
         updating = true;
         if (ready) version.setSelection(Math.max(0,versionSdks.indexOf(runtime.selectedSdk())), false);
         version.setEnabled(ready && !runtime.running() && !runtime.starting() && !runtime.preparing() && !runtime.stopping());
+        boolean available = ready && runtime.selectedSdk() == 32 && DirectImage.turnipAvailable(DirectImage.root(this,32));
+        turnip.setVisibility(available ? android.view.View.VISIBLE : android.view.View.GONE);
+        turnip.setEnabled(available && version.isEnabled());
+        turnip.setChecked(available && DirectImage.turnipRequested(this));
         if (displayScale != null) {
             if (ready && displayScale.getAdapter() == null) {
                 List<String> labels = new ArrayList<>();
