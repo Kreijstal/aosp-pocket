@@ -121,6 +121,7 @@ def main():
         'system/bin/pocket-runtime-wait-api32':(source/'system/bin/pocket-framework-probe-api32').read_bytes()}
     profile,codec_policy=configure_codec_timeout_profile((source/'system/etc/pocket-profile.prop').read_text())
     generated['system/etc/pocket-profile.prop']=profile.encode()
+    generated['vendor/etc/media_profiles_V1_0.xml']=(ROOT/'runtime/api32/media_profiles_V1_0.xml').read_bytes()
     device_profile,device_payloads,omitted_package_dirs=device_profile_payloads()
     generated.update(device_payloads)
     generated['system/etc/pocket-manager-control32']=b'input-control-v1\n'
