@@ -85,7 +85,9 @@ public final class HostDns implements AutoCloseable {
             .put("validated",caps!=null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
             .put("roaming",caps==null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING))
             .put("suspended",caps==null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))
-            .put("congested",caps==null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED));
+            .put("congested",caps==null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED))
+            .put("downstream_kbps",caps==null?0:caps.getLinkDownstreamBandwidthKbps())
+            .put("upstream_kbps",caps==null?0:caps.getLinkUpstreamBandwidthKbps());
         JSONArray transports=new JSONArray(),dns=new JSONArray();
         if(caps!=null)for(int t=0;t<=7;t++)if(caps.hasTransport(t))transports.put(t);
         LinkProperties link=active==null?null:manager.getLinkProperties(active);

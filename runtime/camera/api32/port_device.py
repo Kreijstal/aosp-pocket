@@ -107,6 +107,122 @@ ExternalCameraDevice::ExternalCameraDevice(
             : ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN;
     UPDATE(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &timestampSource, 1);'''),
 ('    const int32_t orientation = mCfg.orientation;\n','    const int32_t orientation = mHost.orientation;\n'),
+('''    const uint8_t opticalStabilizationMode =
+        ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+    UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+           &opticalStabilizationMode, 1);''',
+ '''    const uint8_t opticalStabilizationMode =
+        ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+    if (!mHost.oisModes.empty()) {
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+               mHost.oisModes.data(), mHost.oisModes.size());
+    } else {
+        UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+               &opticalStabilizationMode, 1);
+    }'''),
+('''    const uint8_t noiseReductionMode = ANDROID_NOISE_REDUCTION_MODE_OFF;
+    UPDATE(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+           &noiseReductionMode, 1);''',
+ '''    const uint8_t noiseReductionMode = ANDROID_NOISE_REDUCTION_MODE_OFF;
+    if (!mHost.nrModes.empty()) {
+        UPDATE(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+               mHost.nrModes.data(), mHost.nrModes.size());
+    } else {
+        UPDATE(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+               &noiseReductionMode, 1);
+    }'''),
+('''    const int32_t controlAeCompensationRange[] = {0, 0};
+    UPDATE(ANDROID_CONTROL_AE_COMPENSATION_RANGE, controlAeCompensationRange,
+           ARRAY_SIZE(controlAeCompensationRange));
+    const camera_metadata_rational_t controlAeCompensationStep[] = {{0, 1}};
+    UPDATE(ANDROID_CONTROL_AE_COMPENSATION_STEP, controlAeCompensationStep,
+           ARRAY_SIZE(controlAeCompensationStep));
+
+
+    // TODO: Check V4L2_CID_AUTO_FOCUS_*.
+    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_AUTO,
+                                        ANDROID_CONTROL_AF_MODE_OFF};
+    UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes,
+           ARRAY_SIZE(afAvailableModes));''',
+ '''    const int32_t controlAeCompensationRange[] = {
+        mHost.hasAeComp ? mHost.aeCompMin : 0,
+        mHost.hasAeComp ? mHost.aeCompMax : 0};
+    UPDATE(ANDROID_CONTROL_AE_COMPENSATION_RANGE, controlAeCompensationRange,
+           ARRAY_SIZE(controlAeCompensationRange));
+    const camera_metadata_rational_t controlAeCompensationStep[] = {{
+        mHost.hasAeComp ? mHost.aeCompStepNum : 0,
+        mHost.hasAeComp ? mHost.aeCompStepDen : 1}};
+    UPDATE(ANDROID_CONTROL_AE_COMPENSATION_STEP, controlAeCompensationStep,
+           ARRAY_SIZE(controlAeCompensationStep));
+
+    const uint8_t afAvailableModes[] = {ANDROID_CONTROL_AF_MODE_AUTO,
+                                        ANDROID_CONTROL_AF_MODE_OFF};
+    if (!mHost.afModes.empty()) {
+        UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES,
+               mHost.afModes.data(), mHost.afModes.size());
+    } else {
+        UPDATE(ANDROID_CONTROL_AF_AVAILABLE_MODES, afAvailableModes,
+               ARRAY_SIZE(afAvailableModes));
+    }'''),
+('''    // TODO: V4L2_CID_ZOOM_*
+    const float scalerAvailableMaxDigitalZoom[] = {1};
+    UPDATE(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM,
+           scalerAvailableMaxDigitalZoom,
+           ARRAY_SIZE(scalerAvailableMaxDigitalZoom));
+
+    return OK;''',
+ '''    const float scalerAvailableMaxDigitalZoom[] = {
+        mHost.hasMaxDigitalZoom ? mHost.maxDigitalZoom : 1.0f};
+    UPDATE(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM,
+           scalerAvailableMaxDigitalZoom,
+           ARRAY_SIZE(scalerAvailableMaxDigitalZoom));
+
+    return OK;'''),
+('''    int32_t activeArraySize[] = {0, 0,
+                                 static_cast<int32_t>(maximumFormat.width),
+                                 static_cast<int32_t>(maximumFormat.height)};
+    UPDATE(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
+           activeArraySize, ARRAY_SIZE(activeArraySize));
+    UPDATE(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, activeArraySize,
+           ARRAY_SIZE(activeArraySize));
+
+    int32_t pixelArraySize[] = {static_cast<int32_t>(maximumFormat.width),
+                                static_cast<int32_t>(maximumFormat.height)};''',
+ '''    const int32_t sensorW = mHost.hasPixelArraySize
+        ? mHost.pixelArrayWidth : static_cast<int32_t>(maximumFormat.width);
+    const int32_t sensorH = mHost.hasPixelArraySize
+        ? mHost.pixelArrayHeight : static_cast<int32_t>(maximumFormat.height);
+    int32_t activeArraySize[] = {0, 0, sensorW, sensorH};
+    UPDATE(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
+           activeArraySize, ARRAY_SIZE(activeArraySize));
+    UPDATE(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, activeArraySize,
+           ARRAY_SIZE(activeArraySize));
+
+    int32_t pixelArraySize[] = {sensorW, sensorH};'''),
+('''        ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
+        ANDROID_STATISTICS_SCENE_FLICKER};
+    UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, availableResultKeys,
+           ARRAY_SIZE(availableResultKeys));''',
+ '''        ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
+        ANDROID_STATISTICS_SCENE_FLICKER,
+        ANDROID_SENSOR_EXPOSURE_TIME,
+        ANDROID_SENSOR_FRAME_DURATION,
+        ANDROID_SENSOR_ROLLING_SHUTTER_SKEW,
+        ANDROID_SENSOR_SENSITIVITY,
+        ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL,
+        ANDROID_SENSOR_GREEN_SPLIT,
+        ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,
+        ANDROID_CONTROL_AF_SCENE_CHANGE,
+        ANDROID_CONTROL_ZOOM_RATIO,
+        ANDROID_LENS_APERTURE,
+        ANDROID_LENS_FOCAL_LENGTH,
+        ANDROID_LENS_FOCUS_DISTANCE,
+        ANDROID_LENS_FILTER_DENSITY,
+        ANDROID_LENS_STATE,
+        ANDROID_COLOR_CORRECTION_MODE,
+        ANDROID_TONEMAP_MODE};
+    UPDATE(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, availableResultKeys,
+           ARRAY_SIZE(availableResultKeys));'''),
 ('''    UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
            AVAILABLE_CHARACTERISTICS_KEYS_3_4.data(),
            AVAILABLE_CHARACTERISTICS_KEYS_3_4.size());''',
@@ -133,6 +249,24 @@ ExternalCameraDevice::ExternalCameraDevice(
     if (mHost.hasHyperfocalDistance) {
         UPDATE(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &mHost.hyperfocalDistance, 1);
         charKeys.push_back(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE);
+    }
+    if (mHost.hasMaxAnalogSensitivity) {
+        UPDATE(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY, &mHost.maxAnalogSensitivity, 1);
+        charKeys.push_back(ANDROID_SENSOR_MAX_ANALOG_SENSITIVITY);
+    }
+    if (mHost.hasSensitivityRange) {
+        const int32_t sensRange[] = {mHost.sensitivityMin, mHost.sensitivityMax};
+        UPDATE(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, sensRange, ARRAY_SIZE(sensRange));
+        charKeys.push_back(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE);
+    }
+    if (mHost.hasExposureTimeRange) {
+        const int64_t expRange[] = {mHost.exposureTimeMin, mHost.exposureTimeMax};
+        UPDATE(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, expRange, ARRAY_SIZE(expRange));
+        charKeys.push_back(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE);
+    }
+    if (mHost.hasMaxFrameDuration) {
+        UPDATE(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &mHost.maxFrameDuration, 1);
+        charKeys.push_back(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION);
     }
     UPDATE(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS,
            charKeys.data(), charKeys.size());'''),

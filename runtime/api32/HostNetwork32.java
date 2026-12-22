@@ -21,6 +21,7 @@ final class HostNetwork32 {
     private final Handler handler;
     private Agent agent;
     private Network network;
+    private int activeTransport=-1;
     private String previous,error;
     HostNetwork32(Context context)throws Exception {
         if(Build.VERSION.SDK_INT!=32)throw new IOException("Expected Android 12L");
@@ -64,11 +65,25 @@ final class HostNetwork32 {
             return new JSONObject(new String(bytes,StandardCharsets.UTF_8)).getJSONObject("network");
         }
     }
-    private static NetworkCapabilities capabilities(JSONObject host)throws Exception {
+    private static int pickTransport(JSONObject host) {
+        JSONArray transports=host.optJSONArray("transports");
+        boolean hasWifi=false,hasCell=false;
+        if(transports!=null) {
+            for(int i=0;i<transports.length();i++) {
+                int t=transports.optInt(i,-1);
+                if(t==NetworkCapabilities.TRANSPORT_WIFI)hasWifi=true;
+                else if(t==NetworkCapabilities.TRANSPORT_CELLULAR)hasCell=true;
+            }
+        }
+        if(hasWifi)return NetworkCapabilities.TRANSPORT_WIFI;
+        if(hasCell)return NetworkCapabilities.TRANSPORT_CELLULAR;
+        return NetworkCapabilities.TRANSPORT_ETHERNET;
+    }
+    private static NetworkCapabilities capabilities(JSONObject host,int transport)throws Exception {
         NetworkCapabilities caps=new NetworkCapabilities();
         Method addTransport=NetworkCapabilities.class.getMethod("addTransportType",int.class);
         Method add=NetworkCapabilities.class.getMethod("addCapability",int.class);
-        addTransport.invoke(caps,NetworkCapabilities.TRANSPORT_ETHERNET);
+        addTransport.invoke(caps,transport);
         add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED);
         add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_TRUSTED);
         add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
@@ -78,6 +93,9 @@ final class HostNetwork32 {
         if(!host.getBoolean("congested"))add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED);
         if(host.getBoolean("internet"))add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_INTERNET);
         if(!host.getBoolean("metered"))add.invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        int down=host.optInt("downstream_kbps",0),up=host.optInt("upstream_kbps",0);
+        if(down>0)NetworkCapabilities.class.getMethod("setLinkDownstreamBandwidthKbps",int.class).invoke(caps,down);
+        if(up>0)NetworkCapabilities.class.getMethod("setLinkUpstreamBandwidthKbps",int.class).invoke(caps,up);
         // VALIDATED belongs to the guest's NetworkMonitor; never manufacture it.
         return caps;
     }
@@ -110,37 +128,54 @@ final class HostNetwork32 {
         }
         private void retired() {
             if(agent!=this)return;
-            agent=null;network=null;previous=null;
+            agent=null;network=null;activeTransport=-1;previous=null;
             System.out.println("API32_HOST_NETWORK_RETIRED transport=shared_host");
         }
         @Override public void onNetworkUnwanted(){retired();}
         @Override public void onNetworkDestroyed(){retired();}
     }
     private void disconnect()throws Exception {
-        Agent old=agent;agent=null;network=null;previous=null;
+        Agent old=agent;agent=null;network=null;activeTransport=-1;previous=null;
         if(old!=null) {
             old.unregister();
             System.out.println("API32_HOST_NETWORK_DISCONNECTED transport=shared_host");
         }
+    }
+    private NetworkAgentConfig buildConfig(int transport)throws Exception {
+        Class<?> builderClass=Class.forName("android.net.NetworkAgentConfig$Builder");Object builder=builderClass.getConstructor().newInstance();
+        int legacyType=transport==NetworkCapabilities.TRANSPORT_WIFI?ConnectivityManager.TYPE_WIFI
+            :(transport==NetworkCapabilities.TRANSPORT_CELLULAR?ConnectivityManager.TYPE_MOBILE:ConnectivityManager.TYPE_ETHERNET);
+        String legacyName=transport==NetworkCapabilities.TRANSPORT_WIFI?"WIFI"
+            :(transport==NetworkCapabilities.TRANSPORT_CELLULAR?"MOBILE":"HOST");
+        builderClass.getMethod("setLegacyType",int.class).invoke(builder,legacyType);
+        builderClass.getMethod("setLegacyTypeName",String.class).invoke(builder,legacyName);
+        builderClass.getMethod("setLegacySubTypeName",String.class).invoke(builder,"Shared host uplink");
+        builderClass.getMethod("setProvisioningNotificationEnabled",boolean.class).invoke(builder,false);
+        builderClass.getMethod("setNat64DetectionEnabled",boolean.class).invoke(builder,false);
+        return (NetworkAgentConfig)builderClass.getMethod("build").invoke(builder);
     }
     private void refresh() {
         try {
             JSONObject host=uplink();
             if(!host.getBoolean("connected")){disconnect();error=null;return;}
             String current=host.toString();if(agent!=null && current.equals(previous))return;
-            NetworkCapabilities caps=capabilities(host);LinkProperties link=properties(host);
+            int transport=pickTransport(host);
+            if(agent!=null && transport!=activeTransport)disconnect();
+            NetworkCapabilities caps=capabilities(host,transport);LinkProperties link=properties(host);
             if(agent==null) {
-                Class<?> builderClass=Class.forName("android.net.NetworkAgentConfig$Builder");Object builder=builderClass.getConstructor().newInstance();
-                builderClass.getMethod("setLegacyType",int.class).invoke(builder,ConnectivityManager.TYPE_ETHERNET);
-                builderClass.getMethod("setLegacyTypeName",String.class).invoke(builder,"HOST");
-                builderClass.getMethod("setLegacySubTypeName",String.class).invoke(builder,"Shared host uplink");
-                builderClass.getMethod("setProvisioningNotificationEnabled",boolean.class).invoke(builder,false);
-                builderClass.getMethod("setNat64DetectionEnabled",boolean.class).invoke(builder,false);
-                NetworkAgentConfig config=(NetworkAgentConfig)builderClass.getMethod("build").invoke(builder);
-                agent=new Agent(caps,link,config);network=agent.register();
-                if(network==null)throw new IOException("NetworkAgent registration returned no network");
+                try {
+                    agent=new Agent(caps,link,buildConfig(transport));network=agent.register();
+                    if(network==null)throw new IOException("NetworkAgent registration returned no network");
+                }catch(Exception primary) {
+                    if(transport==NetworkCapabilities.TRANSPORT_ETHERNET)throw primary;
+                    transport=NetworkCapabilities.TRANSPORT_ETHERNET;
+                    caps=capabilities(host,transport);
+                    agent=new Agent(caps,link,buildConfig(transport));network=agent.register();
+                    if(network==null)throw new IOException("NetworkAgent registration returned no network");
+                }
+                activeTransport=transport;
                 agent.markConnected();
-                System.out.println("API32_HOST_NETWORK_REGISTERED netid="+network+" transport=shared_host");
+                System.out.println("API32_HOST_NETWORK_REGISTERED netid="+network+" transport="+transport);
             }else {
                 agent.sendLinkProperties(link);agent.sendNetworkCapabilities(caps);
             }

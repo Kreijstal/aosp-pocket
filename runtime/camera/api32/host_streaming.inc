@@ -20,6 +20,7 @@ int ExternalCameraDeviceSession::v4l2StreamOffLocked() {
     // Pocket: closing the stream socket stops the host camera.
     mV4l2Fd.reset();
     mV4l2Streaming = false;
+    mHostHasMeta = false;
     return OK;
 }
 
@@ -59,9 +60,10 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(
         }
     }
 
-    // Pocket: the host streams tightly packed I420 of exactly this size.
+    // Pocket: the host streams tightly packed I420 of exactly this size (+ per-frame CaptureResult metadata).
+    mHostHasMeta = false;
     int fd = ::pocket::hostCameraOpen(mCameraId, v4l2Fmt.width, v4l2Fmt.height,
-                                      static_cast<int>(fps + 0.5));
+                                      static_cast<int>(fps + 0.5), &mHostHasMeta);
     if (fd < 0) {
         ALOGE("%s: host camera %s stream %dx%d failed: %d", __FUNCTION__, mCameraId.c_str(),
                 v4l2Fmt.width, v4l2Fmt.height, fd);
@@ -79,7 +81,8 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(
     return OK;
 }
 
-sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t* shutterTs) {
+sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(
+        /*out*/nsecs_t* shutterTs, /*out*/::pocket::HostFrameMetadata* outMeta) {
     ATRACE_CALL();
     sp<V4L2Frame> ret = nullptr;
 
@@ -109,7 +112,7 @@ sp<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(/*out*/nsecs_t
     }
     int64_t hostTimestamp;
     ATRACE_BEGIN("hostCameraRead");
-    int readRet = ::pocket::hostCameraRead(mV4l2Fd.get(), data, &hostTimestamp);
+    int readRet = ::pocket::hostCameraRead(mV4l2Fd.get(), data, &hostTimestamp, mHostHasMeta, outMeta);
     ATRACE_END();
     if (readRet != 0) {
         ALOGE("%s: host frame read failed: %d", __FUNCTION__, readRet);

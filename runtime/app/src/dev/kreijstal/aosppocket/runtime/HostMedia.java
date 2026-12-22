@@ -77,6 +77,32 @@ final class HostMedia {
             if(minFocus!=null && minFocus>=0f)text.append(String.format(Locale.US,"min_focus_distance %.6f\n",minFocus));
             Float hyperfocal=c.get(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE);
             if(hyperfocal!=null && hyperfocal>=0f)text.append(String.format(Locale.US,"hyperfocal_distance %.6f\n",hyperfocal));
+            Integer maxAnalogIso=c.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY);
+            if(maxAnalogIso!=null && maxAnalogIso>0)text.append("max_analog_sensitivity ").append(maxAnalogIso).append('\n');
+            android.util.Range<Integer> isoRange=c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            if(isoRange!=null && isoRange.getLower()>0 && isoRange.getUpper()>=isoRange.getLower())
+                text.append("sensitivity_range ").append(isoRange.getLower()).append(' ').append(isoRange.getUpper()).append('\n');
+            android.util.Range<Long> expRange=c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            if(expRange!=null && expRange.getLower()>0L && expRange.getUpper()>=expRange.getLower())
+                text.append("exposure_time_range ").append(expRange.getLower()).append(' ').append(expRange.getUpper()).append('\n');
+            Long maxFrameDur=c.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
+            if(maxFrameDur!=null && maxFrameDur>0L)text.append("max_frame_duration ").append(maxFrameDur).append('\n');
+            Size pixArr=c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            if(pixArr!=null && pixArr.getWidth()>0 && pixArr.getHeight()>0)
+                text.append("pixel_array ").append(pixArr.getWidth()).append(' ').append(pixArr.getHeight()).append('\n');
+            int[] nrModes=c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            if(nrModes!=null)for(int m:nrModes)text.append("nr_mode ").append(m).append('\n');
+            int[] oisModes=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+            if(oisModes!=null)for(int m:oisModes)text.append("ois_mode ").append(m).append('\n');
+            int[] afModes=c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            if(afModes!=null)for(int m:afModes)text.append("af_mode ").append(m).append('\n');
+            android.util.Range<Integer> aeComp=c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            android.util.Rational aeStep=c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            if(aeComp!=null && aeStep!=null && aeStep.getDenominator()>0)
+                text.append("ae_comp ").append(aeComp.getLower()).append(' ').append(aeComp.getUpper())
+                    .append(' ').append(aeStep.getNumerator()).append(' ').append(aeStep.getDenominator()).append('\n');
+            Float maxZoom=c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            if(maxZoom!=null && maxZoom>=1.0f)text.append(String.format(Locale.US,"max_zoom %.6f\n",maxZoom));
             for(Size s:sizes)text.append("size ").append(s.getWidth()).append(' ').append(s.getHeight()).append(' ')
                 .append(map.getOutputMinFrameDuration(ImageFormat.YUV_420_888,s)).append('\n');
             android.util.Range<Integer>[] ranges=c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
@@ -84,12 +110,78 @@ final class HostMedia {
         }
         return text.toString().getBytes(StandardCharsets.UTF_8);
     }
+    private static final int FRAME_META_BYTES = 96;
+    private static final class FrameMeta {
+        long timestamp;
+        final byte[] bytes = new byte[FRAME_META_BYTES];
+        boolean valid;
+    }
+    private static void putBe32(byte[] b, int off, int v) {
+        b[off] = (byte)(v >>> 24); b[off + 1] = (byte)(v >>> 16);
+        b[off + 2] = (byte)(v >>> 8); b[off + 3] = (byte)v;
+    }
+    private static void putBe64(byte[] b, int off, long v) {
+        b[off] = (byte)(v >>> 56); b[off + 1] = (byte)(v >>> 48);
+        b[off + 2] = (byte)(v >>> 40); b[off + 3] = (byte)(v >>> 32);
+        b[off + 4] = (byte)(v >>> 24); b[off + 5] = (byte)(v >>> 16);
+        b[off + 6] = (byte)(v >>> 8); b[off + 7] = (byte)v;
+    }
+    private static void packCaptureResult(TotalCaptureResult result, FrameMeta out) {
+        byte[] b = out.bytes;
+        Arrays.fill(b, (byte)0);
+        long flags = 0L;
+        Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+        out.timestamp = ts != null ? ts : 0L;
+        Long vLong; Integer vInt; Float vFloat;
+        if ((vLong = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)) != null) { flags |= 1L << 0; putBe64(b, 8, vLong); }
+        if ((vLong = result.get(CaptureResult.SENSOR_FRAME_DURATION)) != null) { flags |= 1L << 1; putBe64(b, 16, vLong); }
+        if ((vLong = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)) != null) { flags |= 1L << 2; putBe64(b, 24, vLong); }
+        if ((vInt = result.get(CaptureResult.SENSOR_SENSITIVITY)) != null) { flags |= 1L << 3; putBe32(b, 32, vInt); }
+        if ((vInt = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)) != null) { flags |= 1L << 4; putBe32(b, 36, vInt); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)) != null) { flags |= 1L << 5; putBe32(b, 40, vInt); }
+        if ((vInt = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)) != null) { flags |= 1L << 6; putBe32(b, 44, vInt); }
+        if ((vFloat = result.get(CaptureResult.LENS_APERTURE)) != null) { flags |= 1L << 7; putBe32(b, 48, Float.floatToRawIntBits(vFloat)); }
+        if ((vFloat = result.get(CaptureResult.LENS_FOCAL_LENGTH)) != null) { flags |= 1L << 8; putBe32(b, 52, Float.floatToRawIntBits(vFloat)); }
+        if ((vFloat = result.get(CaptureResult.LENS_FOCUS_DISTANCE)) != null) { flags |= 1L << 9; putBe32(b, 56, Float.floatToRawIntBits(vFloat)); }
+        if ((vFloat = result.get(CaptureResult.LENS_FILTER_DENSITY)) != null) { flags |= 1L << 10; putBe32(b, 60, Float.floatToRawIntBits(vFloat)); }
+        if (Build.VERSION.SDK_INT >= 30 && (vFloat = result.get(CaptureResult.CONTROL_ZOOM_RATIO)) != null) { flags |= 1L << 11; putBe32(b, 64, Float.floatToRawIntBits(vFloat)); }
+        if ((vFloat = result.get(CaptureResult.SENSOR_GREEN_SPLIT)) != null) { flags |= 1L << 12; putBe32(b, 68, Float.floatToRawIntBits(vFloat)); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AE_STATE)) != null) { flags |= 1L << 13; b[72] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AF_STATE)) != null) { flags |= 1L << 14; b[73] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AWB_STATE)) != null) { flags |= 1L << 15; b[74] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.LENS_STATE)) != null) { flags |= 1L << 16; b[75] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.FLASH_STATE)) != null) { flags |= 1L << 17; b[76] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.FLASH_MODE)) != null) { flags |= 1L << 18; b[77] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AE_MODE)) != null) { flags |= 1L << 19; b[78] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AF_MODE)) != null) { flags |= 1L << 20; b[79] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AWB_MODE)) != null) { flags |= 1L << 21; b[80] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE)) != null) { flags |= 1L << 22; b[81] = (byte)vInt.intValue(); }
+        Boolean vBool;
+        if ((vBool = result.get(CaptureResult.CONTROL_AE_LOCK)) != null) { flags |= 1L << 23; b[82] = (byte)(vBool ? 1 : 0); }
+        if ((vBool = result.get(CaptureResult.CONTROL_AWB_LOCK)) != null) { flags |= 1L << 24; b[83] = (byte)(vBool ? 1 : 0); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AF_SCENE_CHANGE)) != null) { flags |= 1L << 25; b[84] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)) != null) { flags |= 1L << 26; b[85] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)) != null) { flags |= 1L << 27; b[86] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.NOISE_REDUCTION_MODE)) != null) { flags |= 1L << 28; b[87] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.COLOR_CORRECTION_MODE)) != null) { flags |= 1L << 29; b[88] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.COLOR_CORRECTION_ABERRATION_MODE)) != null) { flags |= 1L << 30; b[89] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.TONEMAP_MODE)) != null) { flags |= 1L << 31; b[90] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.STATISTICS_SCENE_FLICKER)) != null) { flags |= 1L << 32; b[91] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_MODE)) != null) { flags |= 1L << 33; b[92] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_CAPTURE_INTENT)) != null) { flags |= 1L << 34; b[93] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AE_PRECAPTURE_TRIGGER)) != null) { flags |= 1L << 35; b[94] = (byte)vInt.intValue(); }
+        if ((vInt = result.get(CaptureResult.CONTROL_AF_TRIGGER)) != null) { flags |= 1L << 36; b[95] = (byte)vInt.intValue(); }
+        putBe64(b, 0, flags);
+        out.valid = (flags != 0L);
+    }
     /**
      * Continuous host camera frames for the guest camera HAL. After the reply, each frame is [int32 length]
-     * [int64 sensor timestamp ns] and tightly packed I420 (Y, U, V), until the guest closes the socket.
+     * [int64 sensor timestamp ns] (plus [int32 metaLen][metaBytes] when args.meta==1) and tightly packed
+     * I420 (Y, U, V), until the guest closes the socket.
      */
     static void cameraStream(Context context,LocalSocket peer,JSONObject args,DataOutputStream out) throws Exception {
         String id=args.getString("id");int width=args.getInt("width"),height=args.getInt("height"),fps=args.optInt("fps",30);
+        final boolean wantMeta=args.optInt("meta",0)!=0;
         CameraManager manager=(CameraManager)context.getSystemService(Context.CAMERA_SERVICE);
         CameraCharacteristics characteristics=manager.getCameraCharacteristics(id);
         android.hardware.camera2.params.StreamConfigurationMap map=characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -118,23 +210,29 @@ final class HostMedia {
         java.util.concurrent.atomic.AtomicLong lastFrame=new java.util.concurrent.atomic.AtomicLong();
         Runnable fail=()->{configured.countDown();ended.countDown();};
         final int frameBytes=width*height*3/2;
-        final int packetBytes=12+frameBytes;
+        final int maxPacketBytes=(wantMeta ? 16 + FRAME_META_BYTES : 12) + frameBytes;
         final Object slotLock=new Object();
         final byte[][] pendingSlot=new byte[1][];
-        final byte[][] freeSlot=new byte[][]{new byte[packetBytes],new byte[packetBytes]};
+        final int[] pendingLen=new int[1];
+        final byte[][] freeSlot=new byte[][]{new byte[maxPacketBytes],new byte[maxPacketBytes]};
         final int[] freeCount=new int[]{2};
         final byte[][] uvScratch=new byte[1][];
+        final FrameMeta[] metaRing=wantMeta ? new FrameMeta[8] : null;
+        if(metaRing!=null)for(int i=0;i<metaRing.length;i++)metaRing[i]=new FrameMeta();
+        final int[] metaHead=new int[]{0};
+        final FrameMeta[] latestMeta=new FrameMeta[]{null};
         Thread writer=new Thread(()->{
             try {
                 while(!cancelled.get()) {
-                    byte[] pkt;
+                    byte[] pkt; int pktLen;
                     synchronized(slotLock) {
                         while(pendingSlot[0]==null && !cancelled.get()) slotLock.wait(200);
                         if(cancelled.get()) break;
                         pkt=pendingSlot[0];
+                        pktLen=pendingLen[0];
                         pendingSlot[0]=null;
                     }
-                    out.write(pkt,0,packetBytes);
+                    out.write(pkt,0,pktLen);
                     out.flush();
                     synchronized(slotLock) {
                         if(freeCount[0]<freeSlot.length) freeSlot[freeCount[0]++]=pkt;
@@ -162,17 +260,34 @@ final class HostMedia {
                         }
                     }
                     long ts=image.getTimestamp();
-                    pkt[0]=(byte)(frameBytes>>>24); pkt[1]=(byte)(frameBytes>>>16);
-                    pkt[2]=(byte)(frameBytes>>>8);  pkt[3]=(byte)(frameBytes);
-                    pkt[4]=(byte)(ts>>>56); pkt[5]=(byte)(ts>>>48); pkt[6]=(byte)(ts>>>40); pkt[7]=(byte)(ts>>>32);
-                    pkt[8]=(byte)(ts>>>24); pkt[9]=(byte)(ts>>>16); pkt[10]=(byte)(ts>>>8); pkt[11]=(byte)(ts);
-                    packI420(image,pkt,12,width,height,uvScratch);
+                    putBe32(pkt,0,frameBytes);
+                    putBe64(pkt,4,ts);
+                    int pixelOffset=12;
+                    if(wantMeta) {
+                        FrameMeta matched=null;
+                        for(int i=0;i<metaRing.length;i++) {
+                            FrameMeta candidate=metaRing[i];
+                            if(candidate.valid && candidate.timestamp==ts) { matched=candidate; break; }
+                        }
+                        if(matched==null && latestMeta[0]!=null && latestMeta[0].valid) matched=latestMeta[0];
+                        if(matched!=null) {
+                            putBe32(pkt,12,FRAME_META_BYTES);
+                            System.arraycopy(matched.bytes,0,pkt,16,FRAME_META_BYTES);
+                            pixelOffset=16+FRAME_META_BYTES;
+                        } else {
+                            putBe32(pkt,12,0);
+                            pixelOffset=16;
+                        }
+                    }
+                    packI420(image,pkt,pixelOffset,width,height,uvScratch);
+                    int pktLen=pixelOffset+frameBytes;
                     lastFrame.set(SystemClock.elapsedRealtime());
                     synchronized(slotLock) {
                         if(pendingSlot[0]!=null && freeCount[0]<freeSlot.length) {
                             freeSlot[freeCount[0]++]=pendingSlot[0];
                         }
                         pendingSlot[0]=pkt;
+                        pendingLen[0]=pktLen;
                         slotLock.notifyAll();
                     }
                 } catch(Exception error){failed.compareAndSet(null,error);ended.countDown();}
@@ -195,12 +310,23 @@ final class HostMedia {
             request.addTarget(reader.getSurface());
             if(range!=null)request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,range);
             // The reply precedes every frame: the repeating request starts only after it is written.
-            out.writeInt(0);HostWire.write(out,new JSONObject().put("width",width).put("height",height).put("format","i420")
-                .put("fps_range",range==null?JSONObject.NULL:new JSONArray().put(range.getLower()).put(range.getUpper()))
-                .toString().getBytes(StandardCharsets.UTF_8));out.flush();
+            JSONObject reply=new JSONObject().put("width",width).put("height",height).put("format","i420")
+                .put("fps_range",range==null?JSONObject.NULL:new JSONArray().put(range.getLower()).put(range.getUpper()));
+            if(wantMeta)reply.put("meta",1);
+            out.writeInt(0);HostWire.write(out,reply.toString().getBytes(StandardCharsets.UTF_8));out.flush();
             writer.start();
             lastFrame.set(SystemClock.elapsedRealtime());
-            session.get().setRepeatingRequest(request.build(),null,handler);
+            CameraCaptureSession.CaptureCallback captureCallback=!wantMeta ? null : new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+                    if(cancelled.get() || result==null)return;
+                    FrameMeta slot=metaRing[metaHead[0] & (metaRing.length - 1)];
+                    metaHead[0]++;
+                    packCaptureResult(result, slot);
+                    if(slot.valid) latestMeta[0]=slot;
+                }
+            };
+            session.get().setRepeatingRequest(request.build(),captureCallback,handler);
             // Ends when the guest closes the stream (the next write fails) or the host camera stops delivering.
             while(!ended.await(200,TimeUnit.MILLISECONDS))
                 if(SystemClock.elapsedRealtime()-lastFrame.get()>5000)throw new IOException("Host camera stopped delivering frames");

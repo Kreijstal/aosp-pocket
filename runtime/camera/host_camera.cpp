@@ -121,15 +121,118 @@ std::vector<HostCamera> hostCameras(int* status) {
         } else if (!cameras.empty() && sscanf(line.c_str(), "hyperfocal_distance %f", &fval1) == 1 && fval1 >= 0.0f) {
             cameras.back().hasHyperfocalDistance = true;
             cameras.back().hyperfocalDistance = fval1;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "max_analog_sensitivity %d", &ival) == 1 && ival > 0) {
+            cameras.back().hasMaxAnalogSensitivity = true;
+            cameras.back().maxAnalogSensitivity = ival;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "sensitivity_range %d %d", &low, &high) == 2 && low > 0 && high >= low) {
+            cameras.back().hasSensitivityRange = true;
+            cameras.back().sensitivityMin = low;
+            cameras.back().sensitivityMax = high;
+        } else if (!cameras.empty() && sscanf(line.c_str(), "pixel_array %u %u", &width, &height) == 2 && width > 0 && height > 0) {
+            cameras.back().hasPixelArraySize = true;
+            cameras.back().pixelArrayWidth = static_cast<int32_t>(width);
+            cameras.back().pixelArrayHeight = static_cast<int32_t>(height);
+        } else if (!cameras.empty() && sscanf(line.c_str(), "nr_mode %d", &ival) == 1 && ival >= 0 && ival <= 255) {
+            cameras.back().nrModes.push_back(static_cast<uint8_t>(ival));
+        } else if (!cameras.empty() && sscanf(line.c_str(), "ois_mode %d", &ival) == 1 && ival >= 0 && ival <= 255) {
+            cameras.back().oisModes.push_back(static_cast<uint8_t>(ival));
+        } else if (!cameras.empty() && sscanf(line.c_str(), "af_mode %d", &ival) == 1 && ival >= 0 && ival <= 255) {
+            cameras.back().afModes.push_back(static_cast<uint8_t>(ival));
+        } else if (!cameras.empty() && sscanf(line.c_str(), "max_zoom %f", &fval1) == 1 && fval1 >= 1.0f) {
+            cameras.back().hasMaxDigitalZoom = true;
+            cameras.back().maxDigitalZoom = fval1;
+        } else if (!cameras.empty()) {
+            long long ll1 = 0, ll2 = 0;
+            int a1 = 0, a2 = 0, a3 = 0, a4 = 0;
+            if (sscanf(line.c_str(), "exposure_time_range %lld %lld", &ll1, &ll2) == 2 && ll1 > 0 && ll2 >= ll1) {
+                cameras.back().hasExposureTimeRange = true;
+                cameras.back().exposureTimeMin = ll1;
+                cameras.back().exposureTimeMax = ll2;
+            } else if (sscanf(line.c_str(), "max_frame_duration %lld", &ll1) == 1 && ll1 > 0) {
+                cameras.back().hasMaxFrameDuration = true;
+                cameras.back().maxFrameDuration = ll1;
+            } else if (sscanf(line.c_str(), "ae_comp %d %d %d %d", &a1, &a2, &a3, &a4) == 4 && a4 > 0 && a2 >= a1) {
+                cameras.back().hasAeComp = true;
+                cameras.back().aeCompMin = a1;
+                cameras.back().aeCompMax = a2;
+                cameras.back().aeCompStepNum = a3;
+                cameras.back().aeCompStepDen = a4;
+            }
         }
     }
     return cameras;
 }
 
-int hostCameraOpen(const std::string& id, uint32_t width, uint32_t height, int fps) {
-    char payload[160];
-    snprintf(payload, sizeof(payload), "{\"id\":\"%s\",\"width\":%u,\"height\":%u,\"fps\":%d}",
-             id.c_str(), width, height, fps);
+namespace {
+constexpr uint32_t kFrameMetaBytes = 96;
+
+uint32_t readBe32(const uint8_t* p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
+}
+uint64_t readBe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+float readBeFloat(const uint8_t* p) {
+    uint32_t bits = readBe32(p);
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+void decodeFrameMetadata(const uint8_t* b, HostFrameMetadata* m) {
+    *m = HostFrameMetadata{};
+    m->flags = readBe64(b + 0);
+    m->exposureTimeNs = static_cast<int64_t>(readBe64(b + 8));
+    m->frameDurationNs = static_cast<int64_t>(readBe64(b + 16));
+    m->rollingShutterSkewNs = static_cast<int64_t>(readBe64(b + 24));
+    m->sensitivity = static_cast<int32_t>(readBe32(b + 32));
+    m->postRawSensitivityBoost = static_cast<int32_t>(readBe32(b + 36));
+    m->aeExposureCompensation = static_cast<int32_t>(readBe32(b + 40));
+    m->dynamicWhiteLevel = static_cast<int32_t>(readBe32(b + 44));
+    m->aperture = readBeFloat(b + 48);
+    m->focalLength = readBeFloat(b + 52);
+    m->focusDistance = readBeFloat(b + 56);
+    m->filterDensity = readBeFloat(b + 60);
+    m->zoomRatio = readBeFloat(b + 64);
+    m->greenSplit = readBeFloat(b + 68);
+    m->aeState = b[72];
+    m->afState = b[73];
+    m->awbState = b[74];
+    m->lensState = b[75];
+    m->flashState = b[76];
+    m->flashMode = b[77];
+    m->aeMode = b[78];
+    m->afMode = b[79];
+    m->awbMode = b[80];
+    m->aeAntibandingMode = b[81];
+    m->aeLock = b[82];
+    m->awbLock = b[83];
+    m->afSceneChange = b[84];
+    m->oisMode = b[85];
+    m->videoStabMode = b[86];
+    m->noiseReductionMode = b[87];
+    m->colorCorrectionMode = b[88];
+    m->aberrationMode = b[89];
+    m->tonemapMode = b[90];
+    m->sceneFlicker = b[91];
+    m->controlMode = b[92];
+    m->captureIntent = b[93];
+    m->aePrecaptureTrigger = b[94];
+    m->afTrigger = b[95];
+}
+}  // namespace
+
+int hostCameraOpen(const std::string& id, uint32_t width, uint32_t height, int fps, bool* hasMeta) {
+    char payload[192];
+    if (hasMeta != nullptr) {
+        *hasMeta = false;
+        snprintf(payload, sizeof(payload), "{\"id\":\"%s\",\"width\":%u,\"height\":%u,\"fps\":%d,\"meta\":1}",
+                 id.c_str(), width, height, fps);
+    } else {
+        snprintf(payload, sizeof(payload), "{\"id\":\"%s\",\"width\":%u,\"height\":%u,\"fps\":%d}",
+                 id.c_str(), width, height, fps);
+    }
     std::string body;
     int status;
     int fd = request(kCameraStream, payload, &body, &status);
@@ -137,24 +240,49 @@ int hostCameraOpen(const std::string& id, uint32_t width, uint32_t height, int f
         fprintf(stderr, "POCKET_CAMERA_HOST_UNAVAILABLE id=%s status=%d\n", id.c_str(), status);
         return status < 0 ? status : -status;
     }
+    bool negotiatedMeta = (hasMeta != nullptr) && (body.find("\"meta\":1") != std::string::npos);
+    if (hasMeta != nullptr) *hasMeta = negotiatedMeta;
     // Frames arrive at the stream rate; a stalled host must not hang the capture pipeline.
     setTimeout(fd, 3);
     int rcvbuf = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    fprintf(stderr, "POCKET_CAMERA_HOST_STREAM id=%s size=%ux%u fps=%d open=1\n", id.c_str(), width, height, fps);
+    fprintf(stderr, "POCKET_CAMERA_HOST_STREAM id=%s size=%ux%u fps=%d meta=%d open=1\n",
+            id.c_str(), width, height, fps, negotiatedMeta ? 1 : 0);
     return fd;
 }
 
-int hostCameraRead(int fd, std::vector<uint8_t>& data, int64_t* timestampNs) {
-    uint8_t header[12];
-    if (!readAll(fd, header, sizeof(header))) return -EIO;
-    uint32_t length = (uint32_t)header[0] << 24 | header[1] << 16 | header[2] << 8 | header[3];
-    uint64_t stamp = 0;
-    for (int i = 4; i < 12; i++) stamp = stamp << 8 | header[i];
+int hostCameraRead(int fd, std::vector<uint8_t>& data, int64_t* timestampNs,
+                   bool expectMeta, HostFrameMetadata* meta) {
+    if (meta != nullptr) *meta = HostFrameMetadata{};
+    uint8_t header[16];
+    size_t hdrLen = expectMeta ? 16 : 12;
+    if (!readAll(fd, header, hdrLen)) return -EIO;
+    uint32_t length = readBe32(header);
+    uint64_t stamp = readBe64(header + 4);
     if (length != data.size()) return -EPROTO;
+    if (expectMeta) {
+        uint32_t metaLen = readBe32(header + 12);
+        if (metaLen > 4096) return -EPROTO;
+        if (metaLen > 0) {
+            uint8_t metaBuf[kFrameMetaBytes];
+            size_t toRead = metaLen < kFrameMetaBytes ? metaLen : kFrameMetaBytes;
+            if (!readAll(fd, metaBuf, toRead)) return -EIO;
+            if (metaLen > kFrameMetaBytes) {
+                std::vector<uint8_t> extra(metaLen - kFrameMetaBytes);
+                if (!readAll(fd, extra.data(), extra.size())) return -EIO;
+            }
+            if (meta != nullptr && metaLen >= kFrameMetaBytes) {
+                decodeFrameMetadata(metaBuf, meta);
+            }
+        }
+    }
     if (!readAll(fd, data.data(), length)) return -EIO;
     *timestampNs = static_cast<int64_t>(stamp);
     return 0;
+}
+
+int hostCameraRead(int fd, std::vector<uint8_t>& data, int64_t* timestampNs) {
+    return hostCameraRead(fd, data, timestampNs, false, nullptr);
 }
 
 }  // namespace pocket
