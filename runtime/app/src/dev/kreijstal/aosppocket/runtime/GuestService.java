@@ -51,6 +51,20 @@ public final class GuestService extends Service {
     private FrameListener displayOwner;
     private final java.util.concurrent.ExecutorService transfers =
         java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "PocketTransfer"));
+    private final java.util.concurrent.ExecutorService clipboardSync =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "PocketClipboardSync"));
+    private volatile String lastSyncedClipboard;
+    private volatile boolean autoClipboardInFlight;
+
+    static boolean isAutoClipboardSyncEnabled(Context context) {
+        return context.getSharedPreferences("guest-transfer", MODE_PRIVATE)
+            .getBoolean("auto_clipboard_sync", true);
+    }
+
+    static void setAutoClipboardSyncEnabled(Context context, boolean enabled) {
+        context.getSharedPreferences("guest-transfer", MODE_PRIVATE)
+            .edit().putBoolean("auto_clipboard_sync", enabled).apply();
+    }
     interface TransferCallback<T> {
         void onResult(T value, String error);
     }
@@ -120,12 +134,70 @@ public final class GuestService extends Service {
     void readGuestClipboard(TransferCallback<String> callback) {
         final int targetSdk = sdk;
         final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
-        runTransfer(() -> GuestTransfer.getGuestClipboard(this, root, targetSdk), callback);
+        runTransfer(() -> {
+            String value = GuestTransfer.getGuestClipboard(this, root, targetSdk);
+            if (value != null && !value.isEmpty()) lastSyncedClipboard = value;
+            return value;
+        }, callback);
     }
     void writeGuestClipboard(String text, TransferCallback<Integer> callback) {
         final int targetSdk = sdk;
         final File root = directBackend() ? DirectImage.root(this, targetSdk) : null;
-        runTransfer(() -> GuestTransfer.setGuestClipboard(this, root, targetSdk, text), callback);
+        runTransfer(() -> {
+            int bytes = GuestTransfer.setGuestClipboard(this, root, targetSdk, text);
+            lastSyncedClipboard = text;
+            return bytes;
+        }, callback);
+    }
+    void autoSyncHostToGuest(String hostText) {
+        if (destroyed || !canTransfer() || !isAutoClipboardSyncEnabled(this)) return;
+        if (hostText == null || hostText.isEmpty() || hostText.equals(lastSyncedClipboard)) return;
+        if (autoClipboardInFlight) return;
+        final int targetSdk = sdk;
+        final File root = DirectImage.root(this, targetSdk);
+        autoClipboardInFlight = true;
+        try {
+            clipboardSync.execute(() -> {
+                try {
+                    if (destroyed || !canTransfer()) return;
+                    if (hostText.equals(lastSyncedClipboard)) return;
+                    GuestTransfer.setGuestClipboard(this, root, targetSdk, hostText);
+                    lastSyncedClipboard = hostText;
+                } catch (Exception error) {
+                    Log.d("PocketTransfer", "Auto clipboard host->guest skipped: " + error.getMessage());
+                } finally {
+                    autoClipboardInFlight = false;
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            autoClipboardInFlight = false;
+        }
+    }
+    void autoSyncGuestToHost() {
+        if (destroyed || !canTransfer() || !isAutoClipboardSyncEnabled(this)) return;
+        if (autoClipboardInFlight) return;
+        final int targetSdk = sdk;
+        final File root = DirectImage.root(this, targetSdk);
+        autoClipboardInFlight = true;
+        try {
+            clipboardSync.execute(() -> {
+                try {
+                    if (destroyed || !canTransfer()) return;
+                    String guestText = GuestTransfer.getGuestClipboard(this, root, targetSdk);
+                    if (guestText == null || guestText.isEmpty() || guestText.equals(lastSyncedClipboard)) return;
+                    lastSyncedClipboard = guestText;
+                    main.post(() -> {
+                        if (!destroyed) TransferActivity.writeHostClipboardText(GuestService.this, guestText);
+                    });
+                } catch (Exception error) {
+                    Log.d("PocketTransfer", "Auto clipboard guest->host skipped: " + error.getMessage());
+                } finally {
+                    autoClipboardInFlight = false;
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException closed) {
+            autoClipboardInFlight = false;
+        }
     }
     boolean directBackend() { return sdk == 28 || sdk == 29 || sdk == 32; }
     String androidVersion() { return sdk==32?"12L":sdk==29?"10":sdk==28?"9":"7.1.1"; }
@@ -604,6 +676,7 @@ public final class GuestService extends Service {
     @Override public void onDestroy() {
         destroyed = true;
         transfers.shutdownNow();
+        clipboardSync.shutdownNow();
         adminGeneration++;
         if(admin!=null){admin.close();admin=null;}
         visibleDisplays.clear();

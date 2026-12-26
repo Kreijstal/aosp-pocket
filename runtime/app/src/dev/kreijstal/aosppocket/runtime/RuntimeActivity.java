@@ -13,6 +13,7 @@ abstract class RuntimeActivity extends Activity implements GuestService.Listener
     GuestDisplay display;
     TextView status;
     boolean autoStart;
+    boolean syncClipboardOnFocus;
     private boolean bound;
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -21,6 +22,9 @@ abstract class RuntimeActivity extends Activity implements GuestService.Listener
             if (sdk == 25 || sdk == 28 || sdk == 29 || sdk == 32) runtime.selectSdk(sdk);
             runtime.addListener(RuntimeActivity.this);
             if (autoStart) { autoStart = false; requestStart(); }
+            if (syncClipboardOnFocus && hasWindowFocus()) {
+                syncHostClipboardNow();
+            }
         }
         @Override public void onServiceDisconnected(ComponentName name) {
             if (display != null) display.setRuntime(null);
@@ -49,9 +53,27 @@ abstract class RuntimeActivity extends Activity implements GuestService.Listener
         runtime = null;
         super.onStop();
     }
+    @Override protected void onPause() {
+        if (syncClipboardOnFocus && runtime != null && runtime.canTransfer()) {
+            runtime.autoSyncGuestToHost();
+        }
+        super.onPause();
+    }
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && syncClipboardOnFocus) syncHostClipboardNow();
+    }
+    void syncHostClipboardNow() {
+        if (runtime == null || !runtime.canTransfer()) return;
+        String text = TransferActivity.readHostClipboardText(this);
+        if (text != null && !text.isEmpty()) runtime.autoSyncHostToGuest(text);
+    }
     @Override public void onGuestChanged() {
         if (display != null) display.setRuntime(runtime);
         if (status != null) status.setText(runtime == null ? "Connecting to Android…" : runtime.status());
+        if (syncClipboardOnFocus && hasWindowFocus() && runtime != null && runtime.canTransfer()) {
+            syncHostClipboardNow();
+        }
     }
     void requestStart() {
         if (runtime == null) { autoStart = true; return; }

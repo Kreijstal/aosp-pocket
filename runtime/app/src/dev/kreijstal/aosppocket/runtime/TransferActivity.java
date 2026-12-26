@@ -97,8 +97,21 @@ public final class TransferActivity extends RuntimeActivity {
         receiveClipboard = button("Guest → Host", clipButtons, v -> copyGuestClipboard());
         clipBox.addView(clipButtons, new LinearLayout.LayoutParams(-1, dp(44)));
 
+        CheckBox autoSyncCheck = new CheckBox(this);
+        autoSyncCheck.setText("Auto-sync clipboard when switching apps");
+        autoSyncCheck.setChecked(GuestService.isAutoClipboardSyncEnabled(this));
+        autoSyncCheck.setOnCheckedChangeListener((btn, checked) -> {
+            GuestService.setAutoClipboardSyncEnabled(this, checked);
+            clipboardStatus.setText(checked
+                ? "Auto-syncs Host ↔ Guest when switching into/out of Pocket."
+                : "Manual one-tap transfer only.");
+        });
+        clipBox.addView(autoSyncCheck, new LinearLayout.LayoutParams(-1, -2));
+
         clipboardStatus = new TextView(this);
-        clipboardStatus.setText("Explicit one-tap transfer. No background clipboard sync.");
+        clipboardStatus.setText(autoSyncCheck.isChecked()
+            ? "Auto-syncs Host ↔ Guest when switching into/out of Pocket."
+            : "Manual one-tap transfer only.");
         clipboardStatus.setTextColor(Color.DKGRAY);
         clipboardStatus.setTextSize(12);
         clipboardStatus.setPadding(0, dp(4), 0, 0);

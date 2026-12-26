@@ -35,6 +35,7 @@ public final class GuestActivity extends RuntimeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         autoStart = true;
+        syncClipboardOnFocus = true;
         if (android.os.Build.VERSION.SDK_INT>=33) BackApi33.register(this);
         rightEdge = getPreferences(MODE_PRIVATE).getBoolean("handle-right", true);
         vertical = getPreferences(MODE_PRIVATE).getFloat("handle-y", .35f);
@@ -247,6 +248,7 @@ public final class GuestActivity extends RuntimeActivity {
     @Override public void onPictureInPictureModeChanged(boolean pip,Configuration configuration) {
         super.onPictureInPictureModeChanged(pip,configuration);
         android.util.Log.i("PocketWindows","Guest PiP="+pip+" task="+getTaskId());
+        if (pip && runtime != null && runtime.canTransfer()) runtime.autoSyncGuestToHost();
         handle.setVisibility(pip ? View.GONE : View.VISIBLE); onGuestChanged();
         if (!pip) immersive();
     }
